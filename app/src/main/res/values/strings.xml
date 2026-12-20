@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">JARVIS</string>
+    <string name="accessibility_service_description">Allows JARVIS to perform user-authorized global navigation such as Back, Home, Recents, and Notification panel when requested by voice.</string>
+</resources>

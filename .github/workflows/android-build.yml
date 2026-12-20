@@ -1,0 +1,88 @@
+name: Build JARVIS Android APKs
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x gradlew
+
+      - name: Restore optional google-services.json from GitHub Secret
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
+            echo "$GOOGLE_SERVICES_JSON_B64" | base64 --decode > app/google-services.json
+          fi
+
+      - name: Ensure debug keystore exists for CI debug builds
+        run: |
+          if [ ! -f debug.keystore ]; then
+            echo "Generating standard debug.keystore for CI debug APK signing..."
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run full unit & Robolectric test suite
+        run: ./gradlew :app:testDebugUnitTest --console=plain
+
+      - name: Build Debug APK
+        env:
+          VOICE_PROXY_BASE_URL: ${{ vars.VOICE_PROXY_BASE_URL }}
+        run: ./gradlew :app:assembleDebug --console=plain
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+      - name: Build Signed Release APK (when keystore secret is configured)
+        id: release_build
+        env:
+          UPLOAD_KEYSTORE_B64: ${{ secrets.UPLOAD_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          VOICE_PROXY_BASE_URL: ${{ vars.VOICE_PROXY_BASE_URL }}
+        run: |
+          if [ -z "$UPLOAD_KEYSTORE_B64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Skipping signed Release APK: UPLOAD_KEYSTORE_B64 / STORE_PASSWORD / KEY_PASSWORD secrets are not configured yet."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$UPLOAD_KEYSTORE_B64" | base64 --decode > my-upload-key.jks
+          trap 'rm -f my-upload-key.jks' EXIT
+          export KEYSTORE_PATH="$PWD/my-upload-key.jks"
+          ./gradlew :app:assembleRelease --console=plain
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Signed Release APK artifact
+        if: steps.release_build.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-signed-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          retention-days: 30

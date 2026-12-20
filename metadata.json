@@ -1,0 +1,6 @@
+{
+  "name": "JARVIS",
+  "description": "JARVIS Private Personal Edition — Bengali-first Android AI assistant with 3D golden holographic core, live device telemetry, voice commands, Gemini AI, and native Android controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

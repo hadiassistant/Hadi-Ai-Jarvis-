@@ -1,0 +1,997 @@
+package com.example.service
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.audio.JarvisSpeechEngine
+import com.example.model.AssistantAlias
+import com.example.model.SpeechLanguageMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+enum class MicrophoneUiState(val label: String, val bnLabel: String) {
+  MICROPHONE_OFF("MICROPHONE OFF", "মাইক্রোফোন বন্ধ"),
+  STARTING("STARTING", "চালু হচ্ছে..."),
+  LISTENING("LISTENING", "শুনছি"),
+  PROCESSING("PROCESSING", "প্রক্রিয়াকরণ হচ্ছে..."),
+  SPEAKING("SPEAKING", "কথা বলছি..."),
+  RECONNECTING("RECONNECTING", "পুনঃসংযোগ হচ্ছে..."),
+}
+
+enum class BackgroundListeningState(val label: String, val bnLabel: String) {
+  STOPPED("Stopped", "বন্ধ"),
+  STARTING("Starting Microphone...", "মাইক্রোফোন চালু হচ্ছে..."),
+  LISTENING_VAD("Standby (Local Acoustic VAD)", "শুনছি • লোকাল VAD প্রি-গেট"),
+  VERIFYING_WAKE_WORD("Verifying Wake Word (JARVIS)", "ওয়েক-ওয়ার্ড যাচাই হচ্ছে (JARVIS)..."),
+  RECOGNIZING("Capturing Speech (bn-BD)", "কথা বুঝছি (bn-BD)..."),
+  PAUSED_ECHO_GUARD("Paused (JARVIS Speaking)", "বিরতি • ইকো গার্ড সক্রিয়"),
+  PAUSED_IN_APP_MIC("Paused (In-App Mic Active)", "বিরতি • অ্যাপ মাইক সক্রিয়"),
+  RECONNECTING("Reconnecting Microphone...", "মাইক্রোফোন পুনঃসংযোগ হচ্ছে..."),
+  PERMISSION_REQUIRED("Microphone Permission Needed", "মাইক্রোফোন অনুমতি প্রয়োজন"),
+  ERROR("Microphone Error", "মাইক্রোফোন সমস্যা"),
+}
+
+/**
+ * True Always-Listening Android Microphone Foreground Service (`foregroundServiceType="microphone"`).
+ *
+ * Cycle:
+ * LocalAudioWakeEngine (AudioRecord VAD, 100% offline)
+ *   -> releases AudioRecord (single-session lock)
+ *   -> Android SpeechRecognizer (bn-BD / en-US)
+ *   -> emits recognized utterance on [recognizedCommands]
+ *   -> pauses while JARVIS speaks (echo suppression + acoustic tail)
+ *   -> automatically resumes local VAD listening until user taps MICROPHONE OFF,
+ *      taps STOP in the persistent notification, or gives a supported stop voice command.
+ *
+ * Never fakes active microphone status: [liveMicActive] reflects real hardware capture state only,
+ * and [micUiState] NEVER reports LISTENING when [liveMicActive] is false.
+ */
+class JarvisForegroundService : Service() {
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private val mainHandler = Handler(Looper.getMainLooper())
+
+  private lateinit var wakeEngine: LocalAudioWakeEngine
+  private lateinit var speechEngine: JarvisSpeechEngine
+  private var connectivityManager: ConnectivityManager? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  private var wakeLock: PowerManager.WakeLock? = null
+  private var audioManager: AudioManager? = null
+  private var audioFocusRequest: AudioFocusRequest? = null
+
+  @Volatile private var userStopped = false
+  @Volatile private var recognizingNow = false
+  @Volatile private var activeLanguageMode = SpeechLanguageMode.BENGALI
+  @Volatile private var recoveryAttempt = 0
+  private var recoveryJob: kotlinx.coroutines.Job? = null
+  private var resumeJob: kotlinx.coroutines.Job? = null
+
+  override fun onCreate() {
+    super.onCreate()
+    wakeEngine = LocalAudioWakeEngine(this)
+    speechEngine = JarvisSpeechEngine(this)
+    audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    createNotificationChannel()
+    registerNetworkObserver()
+
+    // Mirror echo-suppression changes immediately inside the active VAD engine
+    serviceScope.launch {
+      _assistantSpeakingGuard.collect { speaking ->
+        wakeEngine.setAssistantSpeaking(speaking)
+        if (_isRunning.value) {
+          if (speaking) {
+            if (recognizingNow) {
+              speechEngine.stopListening()
+              recognizingNow = false
+            }
+            _listeningState.value = BackgroundListeningState.PAUSED_ECHO_GUARD
+            publishMicUiState()
+            refreshNotification()
+          } else if (!userStopped && !recognizingNow && !_externalMicInUse.value) {
+            // Delay briefly for speaker reverb tail before resuming VAD
+            delay(450L)
+            if (!_assistantSpeakingGuard.value && !_externalMicInUse.value && !userStopped && !recognizingNow && _isRunning.value) {
+              beginLocalVadLoop()
+            }
+          }
+        } else {
+          publishMicUiState()
+        }
+      }
+    }
+
+    // Mirror AI/action processing state honestly on notification and UI state
+    serviceScope.launch {
+      _processingActive.collect {
+        publishMicUiState()
+        if (_isRunning.value) {
+          refreshNotification()
+        }
+      }
+    }
+
+    // Yield hardware mic cleanly when the user taps a manual in-app voice action
+    serviceScope.launch {
+      _externalMicInUse.collect { inUse ->
+        if (!_isRunning.value) return@collect
+        if (inUse) {
+          wakeEngine.stop()
+          if (recognizingNow) {
+            speechEngine.stopListening()
+            recognizingNow = false
+          }
+          _liveMicActive.value = false
+          _listeningState.value = BackgroundListeningState.PAUSED_IN_APP_MIC
+          publishMicUiState()
+          refreshNotification()
+        } else if (!userStopped && !recognizingNow && !_assistantSpeakingGuard.value) {
+          delay(350L)
+          if (!_externalMicInUse.value && !_assistantSpeakingGuard.value && !userStopped && !recognizingNow && _isRunning.value) {
+            beginLocalVadLoop()
+          }
+        }
+      }
+    }
+
+    // Track runtime language mode updates without restarting the foreground service
+    serviceScope.launch {
+      _activeLanguageModeFlow.collect { mode ->
+        activeLanguageMode = mode
+      }
+    }
+  }
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    when (intent?.action) {
+      ACTION_STOP -> {
+        JarvisBootReceiver.setBackgroundServicePersisted(this, false)
+        _lastServiceReason.value = "Stopped by user."
+        _userStopEvents.tryEmit(Unit)
+        shutdownCleanly()
+        return START_NOT_STICKY
+      }
+      ACTION_PAUSE_FOR_SPEECH -> {
+        _assistantSpeakingGuard.value = true
+        return START_STICKY
+      }
+      ACTION_RESUME_AFTER_SPEECH -> {
+        _assistantSpeakingGuard.value = false
+        return START_STICKY
+      }
+    }
+
+    val langName = intent?.getStringExtra(EXTRA_LANGUAGE_MODE)
+    activeLanguageMode =
+      SpeechLanguageMode.entries.firstOrNull { it.name == langName } ?: activeLanguageMode
+    _activeLanguageModeFlow.value = activeLanguageMode
+    val modeName = intent?.getStringExtra(EXTRA_OPERATING_MODE)
+    val explicitMode = ListeningOperatingMode.entries.firstOrNull { it.name == modeName }
+    if (explicitMode != null) {
+      _operatingMode.value = explicitMode
+      _continuousCommandMode.value = (explicitMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
+    } else if (intent?.hasExtra(EXTRA_CONTINUOUS_MODE) == true) {
+      val cont = intent.getBooleanExtra(EXTRA_CONTINUOUS_MODE, false)
+      _continuousCommandMode.value = cont
+      _operatingMode.value =
+        if (cont) ListeningOperatingMode.CONTINUOUS_COMMAND
+        else ListeningOperatingMode.WAKE_WORD
+    }
+
+    // Honest permission check BEFORE declaring microphone foreground service active!
+    val hasMicPerm =
+      ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+    if (!hasMicPerm) {
+      _isRunning.value = false
+      _liveMicActive.value = false
+      _listeningState.value = BackgroundListeningState.PERMISSION_REQUIRED
+      _lastError.value = "RECORD_AUDIO পারমিশন ছাড়া মাইক্রোফোন চালু করা যাবে না।"
+      _lastServiceReason.value = "Microphone permission missing."
+      publishMicUiState()
+      stopSelf()
+      return START_NOT_STICKY
+    }
+
+    userStopped = false
+    recoveryAttempt = 0
+    _lastError.value = null
+    _lastServiceReason.value = null
+    _listeningState.value = BackgroundListeningState.STARTING
+    publishMicUiState()
+    JarvisBootReceiver.setBackgroundServicePersisted(this, true)
+    val initialNotification = buildStatusNotification(BackgroundListeningState.STARTING)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        ServiceCompat.startForeground(
+          this,
+          NOTIFICATION_ID,
+          initialNotification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+        )
+      } else {
+        startForeground(NOTIFICATION_ID, initialNotification)
+      }
+    } catch (e: Throwable) {
+      _isRunning.value = false
+      _liveMicActive.value = false
+      _listeningState.value = BackgroundListeningState.ERROR
+      _lastError.value =
+        "Android সিস্টেম ব্যাকগ্রাউন্ড মাইক্রোফোন চালু করতে দেয়নি: ${e.localizedMessage ?: e.javaClass.simpleName}"
+      _lastServiceReason.value = e.localizedMessage ?: "Foreground service start blocked by Android OS."
+      publishMicUiState()
+      stopSelf()
+      return START_NOT_STICKY
+    }
+
+    acquireSafeWakeLock()
+    _isRunning.value = true
+    publishMicUiState()
+    beginLocalVadLoop()
+    return START_STICKY
+  }
+
+  private fun beginLocalVadLoop() {
+    if (userStopped || recognizingNow || _assistantSpeakingGuard.value || _externalMicInUse.value) return
+    if (_operatingMode.value == ListeningOperatingMode.MANUAL_MIC) {
+      // One-tap permanent microphone keeps listening in WAKE_WORD mode unless explicitly stopped.
+      _operatingMode.value = ListeningOperatingMode.WAKE_WORD
+    }
+    recoveryJob?.cancel()
+    if (!_liveMicActive.value && _listeningState.value != BackgroundListeningState.RECONNECTING) {
+      _listeningState.value = BackgroundListeningState.STARTING
+      publishMicUiState()
+    }
+    val started =
+      wakeEngine.start(
+        scope = serviceScope,
+        onHardwareStateChanged = { active ->
+          _liveMicActive.value = active || recognizingNow
+          if (active) {
+            recoveryAttempt = 0
+            if (!recognizingNow && !_assistantSpeakingGuard.value) {
+              _listeningState.value = BackgroundListeningState.LISTENING_VAD
+            }
+          }
+          publishMicUiState()
+          refreshNotification()
+        },
+        onLevel = { norm, db ->
+          _liveMicAmplitude.value = norm
+          _liveMicDb.value = db
+        },
+        onSpeechDetected = {
+          mainHandler.post {
+            if (!userStopped && !_assistantSpeakingGuard.value && !_externalMicInUse.value) {
+              val needWake = _operatingMode.value.requiresWakeWord && !_continuousCommandMode.value
+              runSingleRecognitionTurn(verifyWakeWord = needWake)
+            }
+          }
+        },
+        onHardwareError = { msg ->
+          _lastError.value = msg
+          _liveMicActive.value = false
+          if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+          ) {
+            _listeningState.value = BackgroundListeningState.PERMISSION_REQUIRED
+            _lastServiceReason.value = "Microphone permission was revoked."
+            publishMicUiState()
+            refreshNotification()
+          } else {
+            scheduleControlledRecovery(msg)
+          }
+        },
+      )
+    if (!started && !userStopped) {
+      if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+        PackageManager.PERMISSION_GRANTED
+      ) {
+        _listeningState.value = BackgroundListeningState.PERMISSION_REQUIRED
+        _liveMicActive.value = false
+        publishMicUiState()
+        refreshNotification()
+      } else {
+        scheduleControlledRecovery(_lastError.value ?: "Microphone temporarily unavailable.")
+      }
+    }
+  }
+
+  private fun scheduleControlledRecovery(reason: String) {
+    if (userStopped || !_isRunning.value) return
+    recoveryJob?.cancel()
+    val delayMs = computeRecoveryBackoffMs(recoveryAttempt)
+    recoveryAttempt = (recoveryAttempt + 1).coerceAtMost(MAX_RECOVERY_ATTEMPT_INDEX)
+    _liveMicActive.value = false
+    _listeningState.value = BackgroundListeningState.RECONNECTING
+    _lastServiceReason.value = "$reason (retrying in ${delayMs / 1000.0}s)"
+    publishMicUiState()
+    refreshNotification()
+    recoveryJob =
+      serviceScope.launch {
+        delay(delayMs)
+        if (!userStopped && !recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value && _isRunning.value) {
+          beginLocalVadLoop()
+        }
+      }
+  }
+
+  private fun runSingleRecognitionTurn(verifyWakeWord: Boolean) {
+    if (userStopped || recognizingNow || _assistantSpeakingGuard.value || _externalMicInUse.value) return
+    recognizingNow = true
+    // Keep liveMicActive false until SpeechRecognizer.onReadyForSpeech actually opens hardware capture.
+    _liveMicActive.value = false
+    _listeningState.value =
+      if (verifyWakeWord) BackgroundListeningState.VERIFYING_WAKE_WORD
+      else BackgroundListeningState.RECOGNIZING
+    publishMicUiState()
+    refreshNotification()
+    requestShortAudioFocus()
+
+    speechEngine.startListening(
+      languageMode = activeLanguageMode,
+      preferOffline = verifyWakeWord,
+      onReady = {
+        recoveryAttempt = 0
+        _liveMicActive.value = true
+        _listeningState.value =
+          if (verifyWakeWord) BackgroundListeningState.VERIFYING_WAKE_WORD
+          else BackgroundListeningState.RECOGNIZING
+        publishMicUiState()
+        refreshNotification()
+      },
+      onAudioLevel = { sample ->
+        _liveMicAmplitude.value = sample.normalizedLevel
+        _liveMicDb.value = sample.decibels
+      },
+      onPartialText = { partial ->
+        _lastPartialText.value = partial
+      },
+      onFinalText = { finalText ->
+        abandonAudioFocus()
+        recognizingNow = false
+        _lastPartialText.value = ""
+        _liveMicAmplitude.value = 0f
+        serviceScope.launch {
+          _recognizedCommands.emit(finalText)
+        }
+        scheduleVadResume(delayMs = 950L)
+      },
+      onResultsWithConfidence = { candidates, scores ->
+        abandonAudioFocus()
+        recognizingNow = false
+        _lastPartialText.value = ""
+        _liveMicAmplitude.value = 0f
+        if (!verifyWakeWord) {
+          val best = JarvisSpeechEngine.pickBestRecognitionCandidate(candidates, activeLanguageMode)
+          if (best.isNotEmpty()) {
+            serviceScope.launch { _recognizedCommands.emit(best) }
+          }
+          scheduleVadResume(delayMs = 950L)
+          return@startListening
+        }
+
+        when (
+          val verdict =
+            WakeWordVerificationEngine.verify(
+              candidates = candidates,
+              confidenceScores = scores,
+              aliases = _activeAliases.value,
+              minConfidence = _wakeWordConfidenceThreshold.value,
+            )
+        ) {
+          is WakeWordVerificationResult.Verified -> {
+            _wakeEventsCount.value = _wakeEventsCount.value + 1
+            _lastWakeNote.value =
+              "Wake Verified: '${verdict.triggeredName}' (${(verdict.confidence * 100).toInt()}%${if (verdict.usedHeuristicScore) " heuristic" else ""})"
+            if (verdict.remainingCommand.isNotBlank()) {
+              serviceScope.launch {
+                _recognizedCommands.emit("${verdict.triggeredName} ${verdict.remainingCommand}")
+              }
+              scheduleVadResume(delayMs = 950L)
+            } else {
+              // User said only "JARVIS" — immediately capture the actual command without double wake word!
+              serviceScope.launch {
+                delay(180L)
+                if (!userStopped && !_assistantSpeakingGuard.value && !_externalMicInUse.value) {
+                  runSingleRecognitionTurn(verifyWakeWord = false)
+                }
+              }
+            }
+          }
+          is WakeWordVerificationResult.RejectedLowConfidence -> {
+            _lastWakeNote.value =
+              "False Wake Blocked: '${verdict.candidateText}' (${(verdict.confidence * 100).toInt()}% < ${(verdict.threshold * 100).toInt()}%)"
+            scheduleVadResume(delayMs = 260L)
+          }
+          is WakeWordVerificationResult.NoWakeWord -> {
+            if (verdict.heardText.isNotBlank()) {
+              _lastWakeNote.value = "Ignored non-wake speech (Wake Word required)."
+            }
+            scheduleVadResume(delayMs = 260L)
+          }
+        }
+      },
+      onError = { message, isNoMatch ->
+        abandonAudioFocus()
+        recognizingNow = false
+        _liveMicActive.value = false
+        _lastPartialText.value = ""
+        _liveMicAmplitude.value = 0f
+        if (!isNoMatch) {
+          if (isNetworkConnectivityError(message)) {
+            recoveryAttempt = 0
+            _lastError.value = null
+            _lastServiceReason.value = "Internet disconnected — continuing local offline VAD listening."
+            publishMicUiState()
+            refreshNotification()
+            scheduleVadResume(delayMs = 800L)
+          } else {
+            _lastError.value = message
+            scheduleControlledRecovery(message)
+          }
+        } else {
+          recoveryAttempt = 0
+          scheduleVadResume(delayMs = 320L)
+        }
+      },
+    )
+  }
+
+  private fun scheduleVadResume(delayMs: Long) {
+    resumeJob?.cancel()
+    _liveMicActive.value = false
+    publishMicUiState()
+    resumeJob =
+      serviceScope.launch {
+        delay(delayMs)
+        if (!userStopped && !recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value && _isRunning.value) {
+          beginLocalVadLoop()
+        }
+      }
+  }
+
+  private fun shutdownCleanly() {
+    userStopped = true
+    recognizingNow = false
+    recoveryAttempt = 0
+    recoveryJob?.cancel()
+    resumeJob?.cancel()
+    wakeEngine.stop()
+    speechEngine.stopListening()
+    abandonAudioFocus()
+    releaseWakeLock()
+    _liveMicActive.value = false
+    _processingActive.value = false
+    _liveMicAmplitude.value = 0f
+    _liveMicDb.value = -60f
+    _lastPartialText.value = ""
+    _listeningState.value = BackgroundListeningState.STOPPED
+    _isRunning.value = false
+    publishMicUiState()
+    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    stopSelf()
+  }
+
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    // Keep listening when user swipes JARVIS away from Recents as long as user did not press STOP.
+    if (!userStopped && _isRunning.value) {
+      _lastServiceReason.value = "Running in background after app task removed."
+      refreshNotification()
+    }
+    super.onTaskRemoved(rootIntent)
+  }
+
+  override fun onLowMemory() {
+    _lastServiceReason.value = "Android reported low memory; keeping lightweight VAD only."
+    super.onLowMemory()
+  }
+
+  override fun onTrimMemory(level: Int) {
+    if (level >= TRIM_MEMORY_BACKGROUND) {
+      _lastServiceReason.value = "System memory pressure detected (level $level)."
+    }
+    super.onTrimMemory(level)
+  }
+
+  override fun onTimeout(startId: Int, fgsType: Int) {
+    _lastError.value = "Android OS foreground microphone time limit reached."
+    _lastServiceReason.value = "Android OS terminated foreground microphone service (timeout)."
+    _userStopEvents.tryEmit(Unit)
+    shutdownCleanly()
+    super.onTimeout(startId, fgsType)
+  }
+
+  override fun onDestroy() {
+    val wasUnexpected = !userStopped && _isRunning.value
+    userStopped = true
+    recognizingNow = false
+    recoveryJob?.cancel()
+    resumeJob?.cancel()
+    wakeEngine.stop()
+    speechEngine.release()
+    abandonAudioFocus()
+    releaseWakeLock()
+    unregisterNetworkObserver()
+    serviceScope.cancel()
+    _liveMicActive.value = false
+    _processingActive.value = false
+    _liveMicAmplitude.value = 0f
+    _liveMicDb.value = -60f
+    _listeningState.value = BackgroundListeningState.STOPPED
+    _isRunning.value = false
+    if (wasUnexpected && _lastServiceReason.value == null) {
+      _lastServiceReason.value = "Service destroyed by Android OS."
+    }
+    publishMicUiState()
+    super.onDestroy()
+  }
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  private fun acquireSafeWakeLock() {
+    try {
+      if (wakeLock?.isHeld == true) return
+      val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+      wakeLock =
+        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Jarvis::AlwaysListeningWakeLock").apply {
+          setReferenceCounted(false)
+          // Bounded 6-hour wake lock safety cap
+          acquire(6L * 60L * 60L * 1000L)
+        }
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun releaseWakeLock() {
+    try {
+      if (wakeLock?.isHeld == true) wakeLock?.release()
+    } catch (_: Throwable) {
+    } finally {
+      wakeLock = null
+    }
+  }
+
+  private fun requestShortAudioFocus() {
+    val am = audioManager ?: return
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val req =
+          AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(
+              AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            )
+            .build()
+        audioFocusRequest = req
+        am.requestAudioFocus(req)
+      } else {
+        @Suppress("DEPRECATION")
+        am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun abandonAudioFocus() {
+    val am = audioManager ?: return
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        audioFocusRequest = null
+      } else {
+        @Suppress("DEPRECATION")
+        am.abandonAudioFocus(null)
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun createNotificationChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val channel =
+        NotificationChannel(
+          CHANNEL_ID,
+          "JARVIS Always Listening Microphone",
+          NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+          description = "Always visible whenever JARVIS microphone listening is active in the background."
+          setShowBadge(false)
+        }
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      nm?.createNotificationChannel(channel)
+    }
+  }
+
+  private fun buildStatusNotification(state: BackgroundListeningState): Notification {
+    val openIntent =
+      Intent(this, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+      }
+    val openPending =
+      PendingIntent.getActivity(
+        this,
+        101,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val stopIntent = Intent(this, JarvisForegroundService::class.java).apply { action = ACTION_STOP }
+    val stopPending =
+      PendingIntent.getService(
+        this,
+        102,
+        stopIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val modeTag =
+      when {
+        _continuousCommandMode.value -> "Continuous"
+        _operatingMode.value.requiresWakeWord -> "Wake-Word (${(_wakeWordConfidenceThreshold.value * 100).toInt()}%)"
+        else -> _operatingMode.value.label
+      }
+    val contentText =
+      when {
+        _assistantSpeakingGuard.value -> "SPEAKING • Echo Guard active"
+        _processingActive.value -> "PROCESSING • Executing your command..."
+        state == BackgroundListeningState.STARTING -> "STARTING • Initializing microphone..."
+        state == BackgroundListeningState.LISTENING_VAD ->
+          "LISTENING ($modeTag • Local VAD) • ${_networkSummary.value}"
+        state == BackgroundListeningState.VERIFYING_WAKE_WORD ->
+          "LISTENING • Verifying Wake Word 'JARVIS'..."
+        state == BackgroundListeningState.RECOGNIZING ->
+          "LISTENING • Capturing voice command..."
+        state == BackgroundListeningState.RECONNECTING ->
+          "RECONNECTING • Waiting for microphone..."
+        state == BackgroundListeningState.PAUSED_ECHO_GUARD ->
+          "SPEAKING • Mic paused (Echo Guard)"
+        state == BackgroundListeningState.PAUSED_IN_APP_MIC ->
+          "Mic yielded to active in-app voice session"
+        state == BackgroundListeningState.PERMISSION_REQUIRED ->
+          "Microphone permission required"
+        state == BackgroundListeningState.ERROR ->
+          _lastError.value ?: "Microphone error"
+        else -> "MICROPHONE OFF"
+      }
+
+    val titleState = _micUiState.value.label
+    return NotificationCompat.Builder(this, CHANNEL_ID)
+      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+      .setContentTitle("JARVIS • $titleState")
+      .setContentText(contentText)
+      .setOngoing(true)
+      .setSilent(true)
+      .setContentIntent(openPending)
+      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "STOP", stopPending)
+      .addAction(android.R.drawable.ic_menu_view, "Open JARVIS", openPending)
+      .build()
+  }
+
+  private fun refreshNotification() {
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    if (_isRunning.value) {
+      nm.notify(NOTIFICATION_ID, buildStatusNotification(_listeningState.value))
+    }
+  }
+
+  private fun registerNetworkObserver() {
+    try {
+      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+      connectivityManager = cm
+      val cb =
+        object : ConnectivityManager.NetworkCallback() {
+          override fun onAvailable(network: Network) {
+            _networkSummary.value = describeActiveNetwork(cm)
+            refreshNotification()
+          }
+
+          override fun onLost(network: Network) {
+            _networkSummary.value = describeActiveNetwork(cm)
+            refreshNotification()
+          }
+
+          override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            _networkSummary.value = describeActiveNetwork(cm)
+          }
+        }
+      cm.registerDefaultNetworkCallback(cb)
+      networkCallback = cb
+      _networkSummary.value = describeActiveNetwork(cm)
+    } catch (_: Throwable) {
+      _networkSummary.value = "Local Telemetry Active"
+    }
+  }
+
+  private fun unregisterNetworkObserver() {
+    try {
+      val cb = networkCallback ?: return
+      connectivityManager?.unregisterNetworkCallback(cb)
+    } catch (_: Throwable) {
+    } finally {
+      networkCallback = null
+    }
+  }
+
+  private fun describeActiveNetwork(cm: ConnectivityManager): String {
+    val net = cm.activeNetwork ?: return "Offline"
+    val caps = cm.getNetworkCapabilities(net) ?: return "Offline"
+    return when {
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Mobile Data"
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+      else -> "Online"
+    }
+  }
+
+  companion object {
+    const val CHANNEL_ID = "jarvis_background_channel"
+    const val NOTIFICATION_ID = 7042
+    const val ACTION_STOP = "com.example.service.ACTION_STOP_JARVIS_BG"
+    const val ACTION_PAUSE_FOR_SPEECH = "com.example.service.ACTION_PAUSE_FOR_SPEECH"
+    const val ACTION_RESUME_AFTER_SPEECH = "com.example.service.ACTION_RESUME_AFTER_SPEECH"
+    const val EXTRA_LANGUAGE_MODE = "extra_language_mode"
+    const val EXTRA_CONTINUOUS_MODE = "extra_continuous_mode"
+    const val EXTRA_OPERATING_MODE = "extra_operating_mode"
+
+    private val _isRunning = MutableStateFlow(false)
+    val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+    private val _liveMicActive = MutableStateFlow(false)
+    val liveMicActive: StateFlow<Boolean> = _liveMicActive.asStateFlow()
+
+    private val _liveMicAmplitude = MutableStateFlow(0f)
+    val liveMicAmplitude: StateFlow<Float> = _liveMicAmplitude.asStateFlow()
+
+    private val _liveMicDb = MutableStateFlow(-60f)
+    val liveMicDb: StateFlow<Float> = _liveMicDb.asStateFlow()
+
+    private val _lastPartialText = MutableStateFlow("")
+    val lastPartialText: StateFlow<String> = _lastPartialText.asStateFlow()
+
+    private val _listeningState = MutableStateFlow(BackgroundListeningState.STOPPED)
+    val listeningState: StateFlow<BackgroundListeningState> = _listeningState.asStateFlow()
+
+    private val _micUiState = MutableStateFlow(MicrophoneUiState.MICROPHONE_OFF)
+    val micUiState: StateFlow<MicrophoneUiState> = _micUiState.asStateFlow()
+
+    private val _processingActive = MutableStateFlow(false)
+    val processingActive: StateFlow<Boolean> = _processingActive.asStateFlow()
+
+    private val _lastServiceReason = MutableStateFlow<String?>(null)
+    val lastServiceReason: StateFlow<String?> = _lastServiceReason.asStateFlow()
+
+    private val _userStopEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val userStopEvents: SharedFlow<Unit> = _userStopEvents.asSharedFlow()
+
+    private val _continuousCommandMode = MutableStateFlow(false)
+    val continuousCommandMode: StateFlow<Boolean> = _continuousCommandMode.asStateFlow()
+
+    private val _operatingMode = MutableStateFlow(ListeningOperatingMode.WAKE_WORD)
+    val operatingMode: StateFlow<ListeningOperatingMode> = _operatingMode.asStateFlow()
+
+    private val _wakeWordConfidenceThreshold =
+      MutableStateFlow(WakeWordVerificationEngine.DEFAULT_MIN_CONFIDENCE)
+    val wakeWordConfidenceThreshold: StateFlow<Float> = _wakeWordConfidenceThreshold.asStateFlow()
+
+    private val _activeAliases = MutableStateFlow<List<AssistantAlias>>(emptyList())
+
+    private val _lastWakeNote = MutableStateFlow<String?>(null)
+    val lastWakeNote: StateFlow<String?> = _lastWakeNote.asStateFlow()
+
+    private val _wakeEventsCount = MutableStateFlow(0)
+    val wakeEventsCount: StateFlow<Int> = _wakeEventsCount.asStateFlow()
+
+    private val _assistantSpeakingGuard = MutableStateFlow(false)
+    val assistantSpeakingGuard: StateFlow<Boolean> = _assistantSpeakingGuard.asStateFlow()
+
+    private val _externalMicInUse = MutableStateFlow(false)
+    val externalMicInUse: StateFlow<Boolean> = _externalMicInUse.asStateFlow()
+
+    private val _activeLanguageModeFlow = MutableStateFlow(SpeechLanguageMode.BENGALI)
+
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    private val _networkSummary = MutableStateFlow("Local")
+    val networkSummary: StateFlow<String> = _networkSummary.asStateFlow()
+
+    private val _recognizedCommands = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val recognizedCommands: SharedFlow<String> = _recognizedCommands.asSharedFlow()
+
+    private const val MAX_RECOVERY_ATTEMPT_INDEX = 4
+    private val BACKOFF_SCHEDULE_MS = longArrayOf(600L, 1200L, 2400L, 4000L, 5000L)
+
+    fun computeRecoveryBackoffMs(attemptIndex: Int): Long =
+      BACKOFF_SCHEDULE_MS[attemptIndex.coerceIn(0, BACKOFF_SCHEDULE_MS.lastIndex)]
+
+    /**
+     * Pure single-source-of-truth mapping for the 6 visible microphone states.
+     * Guarantees [MicrophoneUiState.LISTENING] is NEVER returned unless hardware capture is truly active.
+     */
+    fun deriveMicrophoneUiState(
+      serviceRunning: Boolean,
+      liveMicActive: Boolean,
+      listeningState: BackgroundListeningState,
+      isProcessing: Boolean,
+      isSpeaking: Boolean,
+    ): MicrophoneUiState =
+      when {
+        isSpeaking -> MicrophoneUiState.SPEAKING
+        !serviceRunning && !liveMicActive -> MicrophoneUiState.MICROPHONE_OFF
+        isProcessing -> MicrophoneUiState.PROCESSING
+        listeningState == BackgroundListeningState.RECONNECTING ||
+          listeningState == BackgroundListeningState.ERROR -> MicrophoneUiState.RECONNECTING
+        listeningState == BackgroundListeningState.PERMISSION_REQUIRED -> MicrophoneUiState.MICROPHONE_OFF
+        liveMicActive &&
+          listeningState in
+          listOf(
+            BackgroundListeningState.LISTENING_VAD,
+            BackgroundListeningState.VERIFYING_WAKE_WORD,
+            BackgroundListeningState.RECOGNIZING,
+          ) -> MicrophoneUiState.LISTENING
+        serviceRunning && listeningState == BackgroundListeningState.STARTING -> MicrophoneUiState.STARTING
+        serviceRunning && !liveMicActive -> MicrophoneUiState.STARTING
+        else -> MicrophoneUiState.MICROPHONE_OFF
+      }
+
+    internal fun isNetworkConnectivityError(message: String): Boolean {
+      val lower = message.lowercase()
+      return "network" in lower ||
+        "internet" in lower ||
+        "নেটওয়ার্ক" in lower ||
+        "নেটওয়ার্ক" in lower ||
+        "ইন্টারনেট" in lower ||
+        "timeout" in lower && "audio" !in lower
+    }
+
+    private fun publishMicUiState() {
+      _micUiState.value =
+        deriveMicrophoneUiState(
+          serviceRunning = _isRunning.value,
+          liveMicActive = _liveMicActive.value,
+          listeningState = _listeningState.value,
+          isProcessing = _processingActive.value,
+          isSpeaking = _assistantSpeakingGuard.value,
+        )
+    }
+
+    fun setProcessingState(processing: Boolean) {
+      _processingActive.value = processing
+      publishMicUiState()
+    }
+
+    fun setAssistantSpeaking(speaking: Boolean) {
+      _assistantSpeakingGuard.value = speaking
+      publishMicUiState()
+    }
+
+    fun setExternalMicInUse(inUse: Boolean) {
+      _externalMicInUse.value = inUse
+    }
+
+    fun setLanguageMode(mode: SpeechLanguageMode) {
+      _activeLanguageModeFlow.value = mode
+    }
+
+    fun setOperatingMode(mode: ListeningOperatingMode) {
+      _operatingMode.value = mode
+      _continuousCommandMode.value = (mode == ListeningOperatingMode.CONTINUOUS_COMMAND)
+    }
+
+    fun setWakeWordThreshold(threshold: Float) {
+      _wakeWordConfidenceThreshold.value =
+        threshold.coerceIn(
+          WakeWordVerificationEngine.MIN_ALLOWED_THRESHOLD,
+          WakeWordVerificationEngine.MAX_ALLOWED_THRESHOLD,
+        )
+    }
+
+    fun setActiveAliases(aliases: List<AssistantAlias>) {
+      _activeAliases.value = aliases
+    }
+
+    fun setContinuousCommandMode(enabled: Boolean) {
+      _continuousCommandMode.value = enabled
+      _operatingMode.value =
+        if (enabled) ListeningOperatingMode.CONTINUOUS_COMMAND
+        else ListeningOperatingMode.WAKE_WORD
+    }
+
+    fun start(
+      context: Context,
+      languageMode: SpeechLanguageMode = SpeechLanguageMode.BENGALI,
+      continuousCommandMode: Boolean = false,
+      operatingMode: ListeningOperatingMode =
+        if (continuousCommandMode) ListeningOperatingMode.CONTINUOUS_COMMAND
+        else ListeningOperatingMode.WAKE_WORD,
+    ): Boolean {
+      val hasMicPerm =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+          PackageManager.PERMISSION_GRANTED
+      if (!hasMicPerm) {
+        _lastError.value = "RECORD_AUDIO পারমিশন বাকি — Always Listening চালু করা যায়নি।"
+        _listeningState.value = BackgroundListeningState.PERMISSION_REQUIRED
+        _liveMicActive.value = false
+        return false
+      }
+      _operatingMode.value = operatingMode
+      _continuousCommandMode.value = (operatingMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
+      _listeningState.value = BackgroundListeningState.STARTING
+      _lastError.value = null
+      _lastServiceReason.value = null
+      publishMicUiState()
+      JarvisBootReceiver.setBackgroundServicePersisted(context, true)
+      return try {
+        val intent =
+          Intent(context, JarvisForegroundService::class.java).apply {
+            putExtra(EXTRA_LANGUAGE_MODE, languageMode.name)
+            putExtra(EXTRA_CONTINUOUS_MODE, operatingMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
+            putExtra(EXTRA_OPERATING_MODE, operatingMode.name)
+          }
+        ContextCompat.startForegroundService(context, intent)
+        true
+      } catch (e: Throwable) {
+        JarvisBootReceiver.setBackgroundServicePersisted(context, false)
+        _lastError.value = e.localizedMessage ?: "Foreground microphone service blocked by Android OS."
+        _lastServiceReason.value = _lastError.value
+        _listeningState.value = BackgroundListeningState.ERROR
+        _liveMicActive.value = false
+        publishMicUiState()
+        false
+      }
+    }
+
+    fun stop(context: Context) {
+      JarvisBootReceiver.setBackgroundServicePersisted(context, false)
+      try {
+        val stopIntent =
+          Intent(context, JarvisForegroundService::class.java).apply { action = ACTION_STOP }
+        context.startService(stopIntent)
+      } catch (_: Throwable) {
+        try {
+          context.stopService(Intent(context, JarvisForegroundService::class.java))
+        } catch (_: Throwable) {
+        }
+      }
+      _isRunning.value = false
+      _liveMicActive.value = false
+      _processingActive.value = false
+      _liveMicAmplitude.value = 0f
+      _listeningState.value = BackgroundListeningState.STOPPED
+      publishMicUiState()
+    }
+  }
+}

@@ -1,0 +1,349 @@
+package com.example.audio
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.util.Log
+import com.example.model.SpeechLanguageMode
+import com.example.model.VoiceGender
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.pow
+
+private const val TAG = "JarvisSpeechEngine"
+
+/**
+ * Manages real Android SpeechRecognizer with Bengali-first (`bn-BD`) priority
+ * plus Bengali-English mixed speech support and real-time RMS voice intensity
+ * updates for the Golden Core.
+ *
+ * STRICT TWO-VOICE-ONLY POLICY:
+ * Android Default TTS / Google TTS / System Voices are permanently disabled for speech output.
+ * SpeechRecognizer is used strictly for voice INPUT (STT) and offline wake-word verification.
+ */
+class JarvisSpeechEngine(private val context: Context) {
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var speechRecognizer: SpeechRecognizer? = null
+  private var tts: TextToSpeech? = null
+  private var ttsReady: Boolean = false
+  @Volatile private var activeUtteranceId: String? = null
+  private var activeBands = FloatArray(8) { 0f }
+
+  val isRecognitionSupported: Boolean
+    get() = SpeechRecognizer.isRecognitionAvailable(context)
+
+  fun initTts(onStatus: (String) -> Unit, onSpeakingChanged: (Boolean) -> Unit) {
+    // STRICT TWO-VOICE-ONLY POLICY:
+    // Android Default TTS / Google TTS / System Voices are permanently disabled.
+    ttsReady = false
+    onSpeakingChanged(false)
+    onStatus("Android/System TTS নিষ্ক্রিয় — শুধুমাত্র অনুমোদিত পুরুষ ও নারী ভয়েস ব্যবহার করা হবে।")
+  }
+
+  @Suppress("UNUSED_PARAMETER")
+  fun speak(
+    text: String,
+    gender: VoiceGender,
+    languageMode: SpeechLanguageMode,
+    voiceSpeed: Float = 1.0f,
+    voiceVolume: Float = 1.0f,
+    queueAdd: Boolean = false,
+    onStatus: (String) -> Unit,
+  ): Boolean {
+    onStatus("Android Default TTS নিষ্ক্রিয় রাখা হয়েছে। অন্য কোনো ভয়েস ব্যবহার করা হয়নি।")
+    return false
+  }
+
+  /**
+   * Permanently disabled under the strict two-voice-only policy.
+   * Always returns `false` and never invokes Android/Google/System TTS.
+   */
+  @Suppress("UNUSED_PARAMETER")
+  fun speakWithProfile(
+    text: String,
+    profile: com.example.model.VoiceProfile,
+    emotion: com.example.model.EmotionalSpeechStyle,
+    languageMode: SpeechLanguageMode,
+    userSpeedMultiplier: Float = 1.0f,
+    voiceVolume: Float = 1.0f,
+    queueAdd: Boolean = false,
+    onStatus: (String) -> Unit,
+  ): Boolean {
+    onStatus("Android/System TTS সম্পূর্ণ নিষ্ক্রিয়। শুধুমাত্র অনুমোদিত পুরুষ/নারী ভয়েস প্রক্সি ব্যবহার করা হয়।")
+    return false
+  }
+
+  fun stopSpeaking() {
+    activeUtteranceId = null
+    try {
+      tts?.stop()
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun startListening(
+    languageMode: SpeechLanguageMode,
+    onReady: () -> Unit,
+    onAudioLevel: (VoiceAudioSample) -> Unit,
+    onPartialText: (String) -> Unit,
+    onFinalText: (String) -> Unit,
+    onError: (String, Boolean) -> Unit,
+    preferOffline: Boolean = false,
+    onResultsWithConfidence: ((List<String>, FloatArray?) -> Unit)? = null,
+  ) {
+    mainHandler.post {
+      if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+        onError(
+          if (languageMode == SpeechLanguageMode.ENGLISH) {
+            "Android Speech Recognition service is not available on this device."
+          } else {
+            "এই ডিভাইসে Android ভয়েস রেকগনিশন সেবা চালু নেই।"
+          },
+          false,
+        )
+        return@post
+      }
+
+      stopListeningInternal()
+
+      try {
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+        speechRecognizer = recognizer
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        recognizer.setRecognitionListener(
+          object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+              if (!finished.get()) onReady()
+            }
+
+            override fun onBeginningOfSpeech() {}
+
+            override fun onRmsChanged(rmsdB: Float) {
+              if (finished.get()) return
+              val clamped = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+              val normalized = clamped.toDouble().pow(0.75).toFloat().coerceIn(0f, 1f)
+              for (i in 0 until 8) {
+                val offset = ((i - 3.5f) * 0.08f)
+                val target = (normalized * (1f - kotlin.math.abs(offset))).coerceIn(0f, 1f)
+                activeBands[i] = activeBands[i] * 0.45f + target * 0.55f
+              }
+              val mappedDb = (-60f + normalized * 54f).coerceIn(-60f, 0f)
+              onAudioLevel(
+                VoiceAudioSample(
+                  normalizedLevel = normalized,
+                  decibels = mappedDb,
+                  waveformBands = activeBands.toList(),
+                )
+              )
+            }
+
+            override fun onBufferReceived(buffer: ByteArray?) {}
+
+            override fun onEndOfSpeech() {}
+
+            override fun onError(error: Int) {
+              if (!finished.compareAndSet(false, true)) return
+              val isNoMatch =
+                error == SpeechRecognizer.ERROR_NO_MATCH ||
+                  error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+              val isEn = languageMode == SpeechLanguageMode.ENGLISH
+              val msg =
+                when (error) {
+                  SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                    if (isEn) "Microphone permission is required for voice commands."
+                    else "ভয়েস কমান্ডের জন্য মাইক্রোফোন পারমিশন প্রয়োজন, স্যার।"
+                  SpeechRecognizer.ERROR_NO_MATCH ->
+                    if (isEn) "No speech detected. Please speak clearly or tap Mic again."
+                    else "কোনো কথা স্পষ্ট শোনা যায়নি, স্যার। আবার মাইক্রোফোনে ট্যাপ করে বলুন।"
+                  SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                    if (isEn) "Speech timed out. Tap Mic when ready to speak."
+                    else "কথা বলার সময় শেষ হয়েছে, স্যার। প্রস্তুত হলে আবার মাইক্রোফোন চাপুন।"
+                  SpeechRecognizer.ERROR_NETWORK,
+                  SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                    if (isEn) "Speech recognizer network unavailable."
+                    else "ভয়েস রেকগনিশনের জন্য নেটওয়ার্ক সংযোগ পাওয়া যায়নি; অফলাইন ভয়েস বা চ্যাট ব্যবহার করুন।"
+                  SpeechRecognizer.ERROR_AUDIO ->
+                    if (isEn) "Audio recording error."
+                    else "অডিও গ্রহণে সমস্যা হয়েছে, স্যার।"
+                  else ->
+                    if (isEn) "Speech recognition unavailable (code $error)."
+                    else "ভয়েস রেকগনিশন সমস্যা হয়েছে (কোড $error)।"
+                }
+              releaseRecognizerOnly(recognizer)
+              onError(msg, isNoMatch)
+            }
+
+            override fun onResults(results: Bundle?) {
+              if (!finished.compareAndSet(false, true)) return
+              val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+              val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+              val best = pickBestRecognitionCandidate(matches, languageMode)
+              releaseRecognizerOnly(recognizer)
+              if (onResultsWithConfidence != null) {
+                onResultsWithConfidence(matches, confidences)
+              } else if (best.isNotEmpty()) {
+                onFinalText(best)
+              } else {
+                onError("কথা স্পষ্টভাবে বোঝা যায়নি, স্যার। অনুগ্রহ করে আবার বলুন।", true)
+              }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+              if (finished.get()) return
+              val matches =
+                partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+              val partial = pickBestRecognitionCandidate(matches, languageMode)
+              if (partial.isNotEmpty()) {
+                onPartialText(partial)
+              }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+          }
+        )
+
+        val intent = buildSpeechIntent(languageMode, preferOffline = preferOffline)
+        recognizer.startListening(intent)
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to start SpeechRecognizer", e)
+        onError(e.localizedMessage ?: "ভয়েস রেকগনিশন চালু করা যায়নি।", false)
+      }
+    }
+  }
+
+  fun stopListening() {
+    mainHandler.post { stopListeningInternal() }
+  }
+
+  private fun releaseRecognizerOnly(recognizer: SpeechRecognizer) {
+    try {
+      recognizer.destroy()
+    } catch (_: Throwable) {
+    }
+    if (speechRecognizer === recognizer) {
+      speechRecognizer = null
+    }
+    activeBands = FloatArray(8) { 0f }
+  }
+
+  private fun stopListeningInternal() {
+    try {
+      speechRecognizer?.stopListening()
+      speechRecognizer?.cancel()
+      speechRecognizer?.destroy()
+    } catch (_: Throwable) {
+    }
+    speechRecognizer = null
+    activeBands = FloatArray(8) { 0f }
+  }
+
+  fun release() {
+    stopListening()
+    activeUtteranceId = null
+    try {
+      tts?.stop()
+      tts?.shutdown()
+    } catch (_: Throwable) {
+    }
+    tts = null
+  }
+
+  companion object {
+    fun resolvePrimaryLanguageTag(languageMode: SpeechLanguageMode): String =
+      when (languageMode) {
+        SpeechLanguageMode.BENGALI -> "bn-BD"
+        SpeechLanguageMode.AUTO -> "bn-BD"
+        SpeechLanguageMode.ENGLISH -> "en-US"
+      }
+
+    fun buildSpeechIntent(
+      languageMode: SpeechLanguageMode,
+      preferOffline: Boolean = false,
+    ): Intent {
+      val primaryLang = resolvePrimaryLanguageTag(languageMode)
+      return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(
+          RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+        )
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, primaryLang)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, primaryLang)
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+        if (preferOffline) {
+          putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        // Always include bn-BD, bn-IN, and en-US hints so Bengali-English mixed speech works reliably
+        val additional =
+          when (languageMode) {
+            SpeechLanguageMode.BENGALI,
+            SpeechLanguageMode.AUTO -> arrayOf("bn-BD", "bn-IN", "en-US")
+            SpeechLanguageMode.ENGLISH -> arrayOf("en-US", "bn-BD")
+          }
+        putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", additional)
+      }
+    }
+
+    /**
+     * When the recognizer returns multiple n-best hypotheses in Bengali-first mode,
+     * prefer a non-empty hypothesis containing Bengali script or clean mixed text.
+     */
+    fun pickBestRecognitionCandidate(
+      candidates: List<String>,
+      languageMode: SpeechLanguageMode,
+    ): String {
+      val clean = candidates.map { it.trim() }.filter { it.isNotEmpty() }
+      if (clean.isEmpty()) return ""
+      if (languageMode == SpeechLanguageMode.BENGALI || languageMode == SpeechLanguageMode.AUTO) {
+        val bengaliFirst = clean.firstOrNull { c -> c.any { ch -> ch in '\u0980'..'\u09FF' } }
+        if (bengaliFirst != null) return bengaliFirst
+      }
+      return clean.first()
+    }
+
+    /**
+     * Splits long ChatGPT-style AI replies into clean sentence-aligned chunks
+     * under Android TextToSpeech.getMaxSpeechInputLength() so long Bengali answers
+     * never get clipped mid-word or rejected by TTS engines.
+     */
+    fun splitIntoSpeechChunks(text: String, maxLen: Int = 1800): List<String> {
+      val clean = text.trim()
+      if (clean.isEmpty()) return emptyList()
+      val safeMax = maxLen.coerceAtLeast(120)
+      if (clean.length <= safeMax) return listOf(clean)
+
+      val chunks = mutableListOf<String>()
+      var start = 0
+      while (start < clean.length) {
+        val endLimit = (start + safeMax).coerceAtMost(clean.length)
+        if (endLimit == clean.length) {
+          val tail = clean.substring(start).trim()
+          if (tail.isNotEmpty()) chunks.add(tail)
+          break
+        }
+        val window = clean.substring(start, endLimit)
+        val sentenceSplit = window.lastIndexOfAny(charArrayOf('।', '.', '?', '!', '\n'))
+        val splitOffset =
+          if (sentenceSplit >= safeMax / 3) {
+            sentenceSplit + 1
+          } else {
+            val spaceSplit = window.lastIndexOf(' ')
+            if (spaceSplit >= safeMax / 4) spaceSplit + 1 else window.length
+          }
+        val piece = clean.substring(start, start + splitOffset).trim()
+        if (piece.isNotEmpty()) chunks.add(piece)
+        start += splitOffset
+        while (start < clean.length && clean[start].isWhitespace()) start++
+      }
+      return chunks
+    }
+  }
+}
