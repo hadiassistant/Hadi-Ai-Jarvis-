@@ -1487,4 +1487,103 @@ class ExampleUnitTest {
     assertFalse(fgs.isNetworkConnectivityError("Recognizer busy"))
     assertFalse(fgs.isNetworkConnectivityError("Insufficient permissions"))
   }
+
+  @Test
+  fun microphoneLifecycleGuardsPreventDuplicatesStaleStopsAndOscillation() {
+    val fgs = com.example.service.JarvisForegroundService.Companion
+
+    // 1. Duplicate start guard: only spawn a new service when not already running or after user stopped
+    assertTrue(fgs.shouldStartNewServiceInstance(alreadyRunning = false, userStopped = false))
+    assertTrue(fgs.shouldStartNewServiceInstance(alreadyRunning = true, userStopped = true))
+    assertFalse(fgs.shouldStartNewServiceInstance(alreadyRunning = true, userStopped = false))
+
+    // 2. Stale programmatic ACTION_STOP sequence guard vs notification STOP (-1)
+    assertFalse(fgs.shouldHonorStopSequence(stopSeq = 4L, latestStartSeq = 5L))
+    assertTrue(fgs.shouldHonorStopSequence(stopSeq = 5L, latestStartSeq = 5L))
+    assertTrue(fgs.shouldHonorStopSequence(stopSeq = 6L, latestStartSeq = 5L))
+    assertTrue(
+      fgs.shouldHonorStopSequence(
+        stopSeq = com.example.service.JarvisForegroundService.NOTIFICATION_STOP_SEQ,
+        latestStartSeq = 99L,
+      )
+    )
+
+    // 3. Error recovery policy: silence & network never turn OFF or trigger backoff loop
+    assertEquals(
+      com.example.service.ErrorRecoveryAction.RESUME_VAD_AFTER_SILENCE,
+      fgs.decideErrorRecoveryAction(isNoMatch = true, isNetworkError = false, hasMicPermission = true),
+    )
+    assertEquals(
+      com.example.service.ErrorRecoveryAction.RESUME_OFFLINE_VAD,
+      fgs.decideErrorRecoveryAction(isNoMatch = false, isNetworkError = true, hasMicPermission = true),
+    )
+    assertEquals(
+      com.example.service.ErrorRecoveryAction.RECONNECT_WITH_BACKOFF,
+      fgs.decideErrorRecoveryAction(isNoMatch = false, isNetworkError = false, hasMicPermission = true),
+    )
+    assertEquals(
+      com.example.service.ErrorRecoveryAction.PERMISSION_REQUIRED,
+      fgs.decideErrorRecoveryAction(isNoMatch = false, isNetworkError = false, hasMicPermission = false),
+    )
+
+    // 4. Full 6-state mapping: Echo Guard -> SPEAKING, Processing -> PROCESSING, Hardware-live -> LISTENING
+    assertEquals(
+      com.example.service.MicrophoneUiState.SPEAKING,
+      fgs.deriveMicrophoneUiState(
+        serviceRunning = true,
+        liveMicActive = false,
+        listeningState = com.example.service.BackgroundListeningState.PAUSED_ECHO_GUARD,
+        isProcessing = false,
+        isSpeaking = false,
+      ),
+    )
+    assertEquals(
+      com.example.service.MicrophoneUiState.PROCESSING,
+      fgs.deriveMicrophoneUiState(
+        serviceRunning = true,
+        liveMicActive = false,
+        listeningState = com.example.service.BackgroundListeningState.LISTENING_VAD,
+        isProcessing = true,
+        isSpeaking = false,
+      ),
+    )
+    assertEquals(
+      com.example.service.MicrophoneUiState.LISTENING,
+      fgs.deriveMicrophoneUiState(
+        serviceRunning = true,
+        liveMicActive = true,
+        listeningState = com.example.service.BackgroundListeningState.LISTENING_VAD,
+        isProcessing = false,
+        isSpeaking = false,
+      ),
+    )
+    assertEquals(
+      com.example.service.MicrophoneUiState.MICROPHONE_OFF,
+      fgs.deriveMicrophoneUiState(
+        serviceRunning = false,
+        liveMicActive = false,
+        listeningState = com.example.service.BackgroundListeningState.STOPPED,
+        isProcessing = false,
+        isSpeaking = false,
+      ),
+    )
+    assertEquals(
+      com.example.service.MicrophoneUiState.RECONNECTING,
+      fgs.deriveMicrophoneUiState(
+        serviceRunning = true,
+        liveMicActive = false,
+        listeningState = com.example.service.BackgroundListeningState.RECONNECTING,
+        isProcessing = false,
+        isSpeaking = false,
+      ),
+    )
+
+    // 5. Controlled capped exponential backoff prevents rapid restart loops
+    assertEquals(600L, fgs.computeRecoveryBackoffMs(0))
+    assertEquals(1200L, fgs.computeRecoveryBackoffMs(1))
+    assertEquals(2400L, fgs.computeRecoveryBackoffMs(2))
+    assertEquals(4000L, fgs.computeRecoveryBackoffMs(3))
+    assertEquals(5000L, fgs.computeRecoveryBackoffMs(4))
+    assertEquals(5000L, fgs.computeRecoveryBackoffMs(50))
+  }
 }

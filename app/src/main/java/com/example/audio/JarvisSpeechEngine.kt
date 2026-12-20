@@ -31,6 +31,7 @@ private const val TAG = "JarvisSpeechEngine"
 class JarvisSpeechEngine(private val context: Context) {
   private val mainHandler = Handler(Looper.getMainLooper())
   private var speechRecognizer: SpeechRecognizer? = null
+  private var activeFinishedFlag: java.util.concurrent.atomic.AtomicBoolean? = null
   private var tts: TextToSpeech? = null
   private var ttsReady: Boolean = false
   @Volatile private var activeUtteranceId: String? = null
@@ -117,6 +118,7 @@ class JarvisSpeechEngine(private val context: Context) {
         val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
         speechRecognizer = recognizer
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        activeFinishedFlag = finished
 
         recognizer.setRecognitionListener(
           object : RecognitionListener {
@@ -230,18 +232,24 @@ class JarvisSpeechEngine(private val context: Context) {
     }
     if (speechRecognizer === recognizer) {
       speechRecognizer = null
+      activeFinishedFlag = null
     }
     activeBands = FloatArray(8) { 0f }
   }
 
   private fun stopListeningInternal() {
-    try {
-      speechRecognizer?.stopListening()
-      speechRecognizer?.cancel()
-      speechRecognizer?.destroy()
-    } catch (_: Throwable) {
-    }
+    activeFinishedFlag?.set(true)
+    activeFinishedFlag = null
+    val rec = speechRecognizer
     speechRecognizer = null
+    if (rec != null) {
+      try {
+        rec.stopListening()
+        rec.cancel()
+        rec.destroy()
+      } catch (_: Throwable) {
+      }
+    }
     activeBands = FloatArray(8) { 0f }
   }
 

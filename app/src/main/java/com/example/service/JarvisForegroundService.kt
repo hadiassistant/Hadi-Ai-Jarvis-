@@ -63,6 +63,13 @@ enum class BackgroundListeningState(val label: String, val bnLabel: String) {
   ERROR("Microphone Error", "মাইক্রোফোন সমস্যা"),
 }
 
+enum class ErrorRecoveryAction {
+  RESUME_VAD_AFTER_SILENCE,
+  RESUME_OFFLINE_VAD,
+  PERMISSION_REQUIRED,
+  RECONNECT_WITH_BACKOFF,
+}
+
 /**
  * True Always-Listening Android Microphone Foreground Service (`foregroundServiceType="microphone"`).
  *
@@ -94,8 +101,23 @@ class JarvisForegroundService : Service() {
   @Volatile private var recognizingNow = false
   @Volatile private var activeLanguageMode = SpeechLanguageMode.BENGALI
   @Volatile private var recoveryAttempt = 0
-  private var recoveryJob: kotlinx.coroutines.Job? = null
-  private var resumeJob: kotlinx.coroutines.Job? = null
+  private var transitionJob: kotlinx.coroutines.Job? = null
+
+  private fun cancelPendingTransitions() {
+    transitionJob?.cancel()
+    transitionJob = null
+  }
+
+  private fun scheduleTransition(delayMs: Long, block: suspend () -> Unit) {
+    cancelPendingTransitions()
+    transitionJob =
+      serviceScope.launch {
+        delay(delayMs)
+        if (!userStopped && _isRunning.value) {
+          block()
+        }
+      }
+  }
 
   override fun onCreate() {
     super.onCreate()
@@ -111,18 +133,21 @@ class JarvisForegroundService : Service() {
         wakeEngine.setAssistantSpeaking(speaking)
         if (_isRunning.value) {
           if (speaking) {
+            cancelPendingTransitions()
             if (recognizingNow) {
               speechEngine.stopListening()
               recognizingNow = false
+              abandonAudioFocus()
             }
             _listeningState.value = BackgroundListeningState.PAUSED_ECHO_GUARD
             publishMicUiState()
             refreshNotification()
           } else if (!userStopped && !recognizingNow && !_externalMicInUse.value) {
-            // Delay briefly for speaker reverb tail before resuming VAD
-            delay(450L)
-            if (!_assistantSpeakingGuard.value && !_externalMicInUse.value && !userStopped && !recognizingNow && _isRunning.value) {
-              beginLocalVadLoop()
+            // Delay briefly for speaker reverb tail before resuming VAD (single tracked job)
+            scheduleTransition(ECHO_RESUME_DELAY_MS) {
+              if (!_assistantSpeakingGuard.value && !_externalMicInUse.value && !recognizingNow) {
+                beginLocalVadLoop()
+              }
             }
           }
         } else {
@@ -146,19 +171,22 @@ class JarvisForegroundService : Service() {
       _externalMicInUse.collect { inUse ->
         if (!_isRunning.value) return@collect
         if (inUse) {
+          cancelPendingTransitions()
           wakeEngine.stop()
           if (recognizingNow) {
             speechEngine.stopListening()
             recognizingNow = false
+            abandonAudioFocus()
           }
           _liveMicActive.value = false
           _listeningState.value = BackgroundListeningState.PAUSED_IN_APP_MIC
           publishMicUiState()
           refreshNotification()
         } else if (!userStopped && !recognizingNow && !_assistantSpeakingGuard.value) {
-          delay(350L)
-          if (!_externalMicInUse.value && !_assistantSpeakingGuard.value && !userStopped && !recognizingNow && _isRunning.value) {
-            beginLocalVadLoop()
+          scheduleTransition(IN_APP_YIELD_RESUME_DELAY_MS) {
+            if (!_externalMicInUse.value && !_assistantSpeakingGuard.value && !recognizingNow) {
+              beginLocalVadLoop()
+            }
           }
         }
       }
@@ -175,6 +203,10 @@ class JarvisForegroundService : Service() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
       ACTION_STOP -> {
+        val stopSeq = intent.getLongExtra(EXTRA_STOP_SEQ, NOTIFICATION_STOP_SEQ)
+        if (!shouldHonorStopSequence(stopSeq = stopSeq, latestStartSeq = latestStartSeq.get())) {
+          return if (_isRunning.value) START_STICKY else START_NOT_STICKY
+        }
         JarvisBootReceiver.setBackgroundServicePersisted(this, false)
         _lastServiceReason.value = "Stopped by user."
         _userStopEvents.tryEmit(Unit)
@@ -223,6 +255,17 @@ class JarvisForegroundService : Service() {
       return START_NOT_STICKY
     }
 
+    // Duplicate start while already active: update mode/language without resetting active capture to STARTING.
+    if (!shouldStartNewServiceInstance(alreadyRunning = _isRunning.value, userStopped = userStopped)) {
+      _lastError.value = null
+      if (!wakeEngine.isHardwareCapturing && !recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value) {
+        beginLocalVadLoop()
+      } else {
+        refreshNotification()
+      }
+      return START_STICKY
+    }
+
     userStopped = false
     recoveryAttempt = 0
     _lastError.value = null
@@ -267,8 +310,11 @@ class JarvisForegroundService : Service() {
       // One-tap permanent microphone keeps listening in WAKE_WORD mode unless explicitly stopped.
       _operatingMode.value = ListeningOperatingMode.WAKE_WORD
     }
-    recoveryJob?.cancel()
-    if (!_liveMicActive.value && _listeningState.value != BackgroundListeningState.RECONNECTING) {
+    cancelPendingTransitions()
+    if (!_liveMicActive.value &&
+      _listeningState.value != BackgroundListeningState.RECONNECTING &&
+      _listeningState.value != BackgroundListeningState.LISTENING_VAD
+    ) {
       _listeningState.value = BackgroundListeningState.STARTING
       publishMicUiState()
     }
@@ -329,7 +375,6 @@ class JarvisForegroundService : Service() {
 
   private fun scheduleControlledRecovery(reason: String) {
     if (userStopped || !_isRunning.value) return
-    recoveryJob?.cancel()
     val delayMs = computeRecoveryBackoffMs(recoveryAttempt)
     recoveryAttempt = (recoveryAttempt + 1).coerceAtMost(MAX_RECOVERY_ATTEMPT_INDEX)
     _liveMicActive.value = false
@@ -337,13 +382,11 @@ class JarvisForegroundService : Service() {
     _lastServiceReason.value = "$reason (retrying in ${delayMs / 1000.0}s)"
     publishMicUiState()
     refreshNotification()
-    recoveryJob =
-      serviceScope.launch {
-        delay(delayMs)
-        if (!userStopped && !recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value && _isRunning.value) {
-          beginLocalVadLoop()
-        }
+    scheduleTransition(delayMs) {
+      if (!recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value) {
+        beginLocalVadLoop()
       }
+    }
   }
 
   private fun runSingleRecognitionTurn(verifyWakeWord: Boolean) {
@@ -421,9 +464,8 @@ class JarvisForegroundService : Service() {
               scheduleVadResume(delayMs = 950L)
             } else {
               // User said only "JARVIS" — immediately capture the actual command without double wake word!
-              serviceScope.launch {
-                delay(180L)
-                if (!userStopped && !_assistantSpeakingGuard.value && !_externalMicInUse.value) {
+              scheduleTransition(180L) {
+                if (!_assistantSpeakingGuard.value && !_externalMicInUse.value) {
                   runSingleRecognitionTurn(verifyWakeWord = false)
                 }
               }
@@ -448,45 +490,59 @@ class JarvisForegroundService : Service() {
         _liveMicActive.value = false
         _lastPartialText.value = ""
         _liveMicAmplitude.value = 0f
-        if (!isNoMatch) {
-          if (isNetworkConnectivityError(message)) {
+        val hasMicPerm =
+          ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        when (
+          decideErrorRecoveryAction(
+            isNoMatch = isNoMatch,
+            isNetworkError = isNetworkConnectivityError(message),
+            hasMicPermission = hasMicPerm,
+          )
+        ) {
+          ErrorRecoveryAction.RESUME_VAD_AFTER_SILENCE -> {
+            recoveryAttempt = 0
+            scheduleVadResume(delayMs = 320L)
+          }
+          ErrorRecoveryAction.RESUME_OFFLINE_VAD -> {
             recoveryAttempt = 0
             _lastError.value = null
             _lastServiceReason.value = "Internet disconnected — continuing local offline VAD listening."
             publishMicUiState()
             refreshNotification()
             scheduleVadResume(delayMs = 800L)
-          } else {
+          }
+          ErrorRecoveryAction.PERMISSION_REQUIRED -> {
+            _lastError.value = message
+            _listeningState.value = BackgroundListeningState.PERMISSION_REQUIRED
+            _lastServiceReason.value = "Microphone permission missing or revoked."
+            publishMicUiState()
+            refreshNotification()
+          }
+          ErrorRecoveryAction.RECONNECT_WITH_BACKOFF -> {
             _lastError.value = message
             scheduleControlledRecovery(message)
           }
-        } else {
-          recoveryAttempt = 0
-          scheduleVadResume(delayMs = 320L)
         }
       },
     )
   }
 
   private fun scheduleVadResume(delayMs: Long) {
-    resumeJob?.cancel()
     _liveMicActive.value = false
     publishMicUiState()
-    resumeJob =
-      serviceScope.launch {
-        delay(delayMs)
-        if (!userStopped && !recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value && _isRunning.value) {
-          beginLocalVadLoop()
-        }
+    scheduleTransition(delayMs) {
+      if (!recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value) {
+        beginLocalVadLoop()
       }
+    }
   }
 
   private fun shutdownCleanly() {
     userStopped = true
     recognizingNow = false
     recoveryAttempt = 0
-    recoveryJob?.cancel()
-    resumeJob?.cancel()
+    cancelPendingTransitions()
     wakeEngine.stop()
     speechEngine.stopListening()
     abandonAudioFocus()
@@ -526,7 +582,8 @@ class JarvisForegroundService : Service() {
 
   override fun onTimeout(startId: Int, fgsType: Int) {
     _lastError.value = "Android OS foreground microphone time limit reached."
-    _lastServiceReason.value = "Android OS terminated foreground microphone service (timeout)."
+    _lastServiceReason.value =
+      "Android OS terminated foreground microphone service (timeout). Tap Microphone ON to restart."
     _userStopEvents.tryEmit(Unit)
     shutdownCleanly()
     super.onTimeout(startId, fgsType)
@@ -536,8 +593,7 @@ class JarvisForegroundService : Service() {
     val wasUnexpected = !userStopped && _isRunning.value
     userStopped = true
     recognizingNow = false
-    recoveryJob?.cancel()
-    resumeJob?.cancel()
+    cancelPendingTransitions()
     wakeEngine.stop()
     speechEngine.release()
     abandonAudioFocus()
@@ -765,6 +821,14 @@ class JarvisForegroundService : Service() {
     const val EXTRA_LANGUAGE_MODE = "extra_language_mode"
     const val EXTRA_CONTINUOUS_MODE = "extra_continuous_mode"
     const val EXTRA_OPERATING_MODE = "extra_operating_mode"
+    const val EXTRA_STOP_SEQ = "extra_stop_seq"
+    const val NOTIFICATION_STOP_SEQ = -1L
+
+    private const val ECHO_RESUME_DELAY_MS = 450L
+    private const val IN_APP_YIELD_RESUME_DELAY_MS = 350L
+
+    private val commandSequence = java.util.concurrent.atomic.AtomicLong(0L)
+    private val latestStartSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -862,9 +926,28 @@ class JarvisForegroundService : Service() {
             BackgroundListeningState.VERIFYING_WAKE_WORD,
             BackgroundListeningState.RECOGNIZING,
           ) -> MicrophoneUiState.LISTENING
+        listeningState == BackgroundListeningState.PAUSED_ECHO_GUARD -> MicrophoneUiState.SPEAKING
         serviceRunning && listeningState == BackgroundListeningState.STARTING -> MicrophoneUiState.STARTING
         serviceRunning && !liveMicActive -> MicrophoneUiState.STARTING
         else -> MicrophoneUiState.MICROPHONE_OFF
+      }
+
+    fun shouldStartNewServiceInstance(alreadyRunning: Boolean, userStopped: Boolean): Boolean =
+      !alreadyRunning || userStopped
+
+    fun shouldHonorStopSequence(stopSeq: Long, latestStartSeq: Long): Boolean =
+      stopSeq == NOTIFICATION_STOP_SEQ || stopSeq >= latestStartSeq
+
+    fun decideErrorRecoveryAction(
+      isNoMatch: Boolean,
+      isNetworkError: Boolean,
+      hasMicPermission: Boolean,
+    ): ErrorRecoveryAction =
+      when {
+        !hasMicPermission -> ErrorRecoveryAction.PERMISSION_REQUIRED
+        isNoMatch -> ErrorRecoveryAction.RESUME_VAD_AFTER_SILENCE
+        isNetworkError -> ErrorRecoveryAction.RESUME_OFFLINE_VAD
+        else -> ErrorRecoveryAction.RECONNECT_WITH_BACKOFF
       }
 
     internal fun isNetworkConnectivityError(message: String): Boolean {
@@ -949,11 +1032,20 @@ class JarvisForegroundService : Service() {
       }
       _operatingMode.value = operatingMode
       _continuousCommandMode.value = (operatingMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
-      _listeningState.value = BackgroundListeningState.STARTING
+      _activeLanguageModeFlow.value = languageMode
       _lastError.value = null
       _lastServiceReason.value = null
-      publishMicUiState()
       JarvisBootReceiver.setBackgroundServicePersisted(context, true)
+      latestStartSeq.set(commandSequence.incrementAndGet())
+
+      // Avoid flashing STARTING or sending duplicate startForegroundService when already running cleanly.
+      if (_isRunning.value) {
+        publishMicUiState()
+        return true
+      }
+
+      _listeningState.value = BackgroundListeningState.STARTING
+      publishMicUiState()
       return try {
         val intent =
           Intent(context, JarvisForegroundService::class.java).apply {
@@ -975,10 +1067,14 @@ class JarvisForegroundService : Service() {
     }
 
     fun stop(context: Context) {
+      val stopSeq = commandSequence.incrementAndGet()
       JarvisBootReceiver.setBackgroundServicePersisted(context, false)
       try {
         val stopIntent =
-          Intent(context, JarvisForegroundService::class.java).apply { action = ACTION_STOP }
+          Intent(context, JarvisForegroundService::class.java).apply {
+            action = ACTION_STOP
+            putExtra(EXTRA_STOP_SEQ, stopSeq)
+          }
         context.startService(stopIntent)
       } catch (_: Throwable) {
         try {

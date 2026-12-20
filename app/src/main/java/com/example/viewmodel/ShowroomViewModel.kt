@@ -83,6 +83,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
   private val appRegistry = InstalledAppRegistry(application)
   private val nativeController = NativeAndroidController(application, appRegistry)
   private val searchEngine = OnlineSearchEngine()
+  private var lastMicToggleEpochMs: Long = 0L
   private val voiceCoordinator: VoiceSystemCoordinator by lazy {
     VoiceSystemCoordinator(
       context = getApplication(),
@@ -563,14 +564,16 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
       JarvisForegroundService.stop(getApplication())
       actuallyEnabled = false
     }
+    val syncedUiState =
+      if (actuallyEnabled) JarvisForegroundService.micUiState.value else MicrophoneUiState.MICROPHONE_OFF
     _uiState.update {
       it.copy(
         micStatusMessage =
           if (!enabled) null
           else if (!actuallyEnabled) JarvisForegroundService.lastError.value
           else null,
-        micUiState = if (actuallyEnabled) JarvisForegroundService.micUiState.value else MicrophoneUiState.MICROPHONE_OFF,
-        micListeningActive = false,
+        micUiState = syncedUiState,
+        micListeningActive = (syncedUiState == MicrophoneUiState.LISTENING),
         profileSettings =
           it.profileSettings.copy(
             backgroundServiceEnabled = actuallyEnabled,
@@ -683,6 +686,9 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun toggleMicListening(onNeedPermission: () -> Unit) {
+    val now = System.currentTimeMillis()
+    if (now - lastMicToggleEpochMs < 350L) return
+    lastMicToggleEpochMs = now
     val isCurrentlyOn =
       _uiState.value.profileSettings.backgroundServiceEnabled ||
         JarvisForegroundService.isRunning.value ||
@@ -715,6 +721,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
       cur.micPermissionGranted &&
       !cur.micListeningActive &&
       !JarvisForegroundService.isRunning.value &&
+      !cur.profileSettings.backgroundServiceEnabled &&
       !cur.aiLoading &&
       cur.pendingConfirmation == null
     ) {
@@ -729,6 +736,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
           stillVoiceSurface &&
           !latest.micListeningActive &&
           !JarvisForegroundService.isRunning.value &&
+          !latest.profileSettings.backgroundServiceEnabled &&
           !latest.aiLoading &&
           !latest.isSpeaking &&
           latest.pendingConfirmation == null
@@ -1550,10 +1558,17 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         )
       if (wantsFollowUp && !queued) {
         pendingFollowUpListenAfterSpeech = false
-        viewModelScope.launch {
-          delay(450L)
-          if (!_uiState.value.micListeningActive && !_uiState.value.isSpeaking) {
-            startVoiceListening()
+        if (!JarvisForegroundService.isRunning.value && !_uiState.value.profileSettings.backgroundServiceEnabled) {
+          viewModelScope.launch {
+            delay(450L)
+            val latest = _uiState.value
+            if (!latest.micListeningActive &&
+              !latest.isSpeaking &&
+              !JarvisForegroundService.isRunning.value &&
+              !latest.profileSettings.backgroundServiceEnabled
+            ) {
+              startVoiceListening()
+            }
           }
         }
       }
@@ -1738,10 +1753,17 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
           )
         if (wantsOnlineFollowUp && !queued) {
           pendingFollowUpListenAfterSpeech = false
-          viewModelScope.launch {
-            delay(450L)
-            if (!_uiState.value.micListeningActive && !_uiState.value.isSpeaking) {
-              startVoiceListening()
+          if (!JarvisForegroundService.isRunning.value && !_uiState.value.profileSettings.backgroundServiceEnabled) {
+            viewModelScope.launch {
+              delay(450L)
+              val latest = _uiState.value
+              if (!latest.micListeningActive &&
+                !latest.isSpeaking &&
+                !JarvisForegroundService.isRunning.value &&
+                !latest.profileSettings.backgroundServiceEnabled
+              ) {
+                startVoiceListening()
+              }
             }
           }
         }

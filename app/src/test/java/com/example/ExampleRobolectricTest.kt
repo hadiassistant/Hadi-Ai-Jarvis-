@@ -171,4 +171,103 @@ class ExampleRobolectricTest {
     assertEquals(apps, registry.apps.value)
     registry.unregister()
   }
+
+  @Test
+  fun `foreground service prevents duplicate starts honors echo guard survives task removal and stops cleanly`() {
+    val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+    val shadowApp = org.robolectric.Shadows.shadowOf(app)
+    shadowApp.grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    val controller = org.robolectric.Robolectric.buildService(com.example.service.JarvisForegroundService::class.java)
+    val service = controller.create().get()
+
+    try {
+      // 1. One ON tap starts one service instance and persists enabled preference
+      val startIntent =
+        android.content.Intent(app, com.example.service.JarvisForegroundService::class.java).apply {
+          putExtra(com.example.service.JarvisForegroundService.EXTRA_LANGUAGE_MODE, com.example.model.SpeechLanguageMode.BENGALI.name)
+          putExtra(com.example.service.JarvisForegroundService.EXTRA_OPERATING_MODE, com.example.service.ListeningOperatingMode.WAKE_WORD.name)
+        }
+      service.onStartCommand(startIntent, 0, 1)
+      assertTrue("Service should report running after ON", com.example.service.JarvisForegroundService.isRunning.value)
+      val prefs = app.getSharedPreferences(com.example.service.JarvisBootReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+      assertTrue(prefs.getBoolean(com.example.service.JarvisBootReceiver.KEY_BG_SERVICE_ENABLED, false))
+
+      // 2. Duplicate start() while already running must NOT emit another startForegroundService intent
+      val beforeStartedService = shadowApp.nextStartedService
+      val duplicateResult =
+        com.example.service.JarvisForegroundService.start(
+          context = app,
+          languageMode = com.example.model.SpeechLanguageMode.ENGLISH,
+          operatingMode = com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+        )
+      assertTrue(duplicateResult)
+      assertTrue("Service must stay running on duplicate start", com.example.service.JarvisForegroundService.isRunning.value)
+      assertEquals(beforeStartedService, shadowApp.nextStartedService)
+      assertEquals(
+        com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+        com.example.service.JarvisForegroundService.operatingMode.value,
+      )
+
+      // 3. Echo Guard pauses recognition into SPEAKING and resumes without stopping service
+      service.onStartCommand(
+        android.content.Intent(app, com.example.service.JarvisForegroundService::class.java).apply {
+          action = com.example.service.JarvisForegroundService.ACTION_PAUSE_FOR_SPEECH
+        },
+        0,
+        2,
+      )
+      assertTrue(com.example.service.JarvisForegroundService.assistantSpeakingGuard.value)
+      assertEquals(
+        com.example.service.MicrophoneUiState.SPEAKING,
+        com.example.service.JarvisForegroundService.micUiState.value,
+      )
+      assertTrue(com.example.service.JarvisForegroundService.isRunning.value)
+
+      service.onStartCommand(
+        android.content.Intent(app, com.example.service.JarvisForegroundService::class.java).apply {
+          action = com.example.service.JarvisForegroundService.ACTION_RESUME_AFTER_SPEECH
+        },
+        0,
+        3,
+      )
+      assertFalse(com.example.service.JarvisForegroundService.assistantSpeakingGuard.value)
+      assertTrue(com.example.service.JarvisForegroundService.isRunning.value)
+
+      // 4. Leaving / swiping app away (onTaskRemoved) must NOT stop the service
+      service.onTaskRemoved(android.content.Intent(app, MainActivity::class.java))
+      assertTrue("Service must remain alive after task removal", com.example.service.JarvisForegroundService.isRunning.value)
+      assertTrue(prefs.getBoolean(com.example.service.JarvisBootReceiver.KEY_BG_SERVICE_ENABLED, false))
+
+      // 5. Stale programmatic ACTION_STOP must NOT kill the newer running session
+      service.onStartCommand(
+        android.content.Intent(app, com.example.service.JarvisForegroundService::class.java).apply {
+          action = com.example.service.JarvisForegroundService.ACTION_STOP
+          putExtra(com.example.service.JarvisForegroundService.EXTRA_STOP_SEQ, 0L)
+        },
+        0,
+        4,
+      )
+      assertTrue("Stale ACTION_STOP must be ignored", com.example.service.JarvisForegroundService.isRunning.value)
+
+      // 6. Explicit notification ACTION_STOP stops cleanly, clears persisted flag, and sets MICROPHONE_OFF
+      service.onStartCommand(
+        android.content.Intent(app, com.example.service.JarvisForegroundService::class.java).apply {
+          action = com.example.service.JarvisForegroundService.ACTION_STOP
+        },
+        0,
+        5,
+      )
+      assertFalse("Notification STOP must stop service", com.example.service.JarvisForegroundService.isRunning.value)
+      assertFalse(com.example.service.JarvisForegroundService.liveMicActive.value)
+      assertEquals(
+        com.example.service.MicrophoneUiState.MICROPHONE_OFF,
+        com.example.service.JarvisForegroundService.micUiState.value,
+      )
+      assertFalse(prefs.getBoolean(com.example.service.JarvisBootReceiver.KEY_BG_SERVICE_ENABLED, true))
+    } finally {
+      controller.destroy()
+      com.example.service.JarvisForegroundService.stop(app)
+    }
+  }
 }

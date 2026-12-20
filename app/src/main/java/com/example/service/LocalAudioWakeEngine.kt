@@ -13,6 +13,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.sqrt
@@ -30,6 +31,8 @@ class LocalAudioWakeEngine(
   private val context: Context,
 ) {
   private val running = AtomicBoolean(false)
+  private val sessionCounter = AtomicLong(0L)
+  @Volatile private var activeSessionId: Long = 0L
   @Volatile private var pausedForEcho: Boolean = false
   @Volatile private var suppressUntilEpochMs: Long = 0L
   private var captureJob: Job? = null
@@ -70,6 +73,8 @@ class LocalAudioWakeEngine(
     if (!running.compareAndSet(false, true)) {
       return true
     }
+    val mySession = sessionCounter.incrementAndGet()
+    activeSessionId = mySession
 
     val minBuf =
       AudioRecord.getMinBufferSize(
@@ -119,15 +124,18 @@ class LocalAudioWakeEngine(
     captureJob =
       scope.launch(Dispatchers.IO) {
         val pcmBuffer = ShortArray(FRAME_SAMPLES)
+        var endedBySpeechHandoff = false
         try {
+          if (activeSessionId != mySession) return@launch
           recorder.startRecording()
           if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
             throw IllegalStateException("AudioRecord did not enter RECORDING state.")
           }
+          if (activeSessionId != mySession) return@launch
           onHardwareStateChanged(true)
 
           var consecutiveReadErrors = 0
-          while (isActive && running.get()) {
+          while (isActive && running.get() && activeSessionId == mySession) {
             val read = recorder.read(pcmBuffer, 0, pcmBuffer.size)
             if (read < 0) {
               consecutiveReadErrors++
@@ -160,8 +168,9 @@ class LocalAudioWakeEngine(
               consecutiveSpeechMs += frameMs
               if (consecutiveSpeechMs >= TRIGGER_HOLD_MS) {
                 consecutiveSpeechMs = 0L
+                endedBySpeechHandoff = true
                 // Release AudioRecord BEFORE notifying SpeechRecognizer (strict single-session lock!)
-                stopInternal()
+                stopInternal(expectedSessionId = mySession)
                 onHardwareStateChanged(false)
                 onSpeechDetected()
                 return@launch
@@ -171,25 +180,30 @@ class LocalAudioWakeEngine(
             }
           }
         } catch (e: Throwable) {
-          if (running.get()) {
+          if (running.get() && activeSessionId == mySession) {
             onHardwareError(e.localizedMessage ?: "মাইক্রোফোন লুপে ত্রুটি হয়েছে।")
           }
         } finally {
-          stopInternal()
-          onHardwareStateChanged(false)
+          if (!endedBySpeechHandoff && activeSessionId == mySession) {
+            stopInternal(expectedSessionId = mySession)
+            onHardwareStateChanged(false)
+          }
         }
       }
     return true
   }
 
   fun stop() {
+    val prevSession = activeSessionId
+    activeSessionId = sessionCounter.incrementAndGet()
     val job = captureJob
     captureJob = null
-    stopInternal()
+    stopInternal(expectedSessionId = prevSession, force = true)
     job?.cancel()
   }
 
-  private fun stopInternal() {
+  private fun stopInternal(expectedSessionId: Long, force: Boolean = false) {
+    if (!force && activeSessionId != expectedSessionId) return
     running.set(false)
     val rec = audioRecord
     audioRecord = null
