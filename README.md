@@ -46,7 +46,7 @@ A private, Bengali-first Android AI assistant built around the preserved Golden/
 ```
 
 ## Build Instructions
-Requirements: **JDK 17**, **Android SDK (API 36)**, Gradle wrapper (`./gradlew`).
+Requirements: **JDK 21** (required for Robolectric 4.16.1 + Android API 36 unit tests), **Android SDK (API 36)**, Gradle wrapper (`./gradlew`).
 
 ```bash
 # If building outside AI Studio from an exported ZIP without debug.keystore:
