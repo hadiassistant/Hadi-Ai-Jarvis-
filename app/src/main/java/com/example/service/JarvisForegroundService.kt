@@ -58,6 +58,7 @@ enum class BackgroundListeningState(val label: String, val bnLabel: String) {
   RECOGNIZING("Capturing Speech (bn-BD)", "কথা বুঝছি (bn-BD)..."),
   PAUSED_ECHO_GUARD("Paused (JARVIS Speaking)", "বিরতি • ইকো গার্ড সক্রিয়"),
   PAUSED_IN_APP_MIC("Paused (In-App Mic Active)", "বিরতি • অ্যাপ মাইক সক্রিয়"),
+  PAUSED_NO_INTERNET("OFF (No Internet)", "বন্ধ • ইন্টারনেট সংযোগ নেই"),
   RECONNECTING("Reconnecting Microphone...", "মাইক্রোফোন পুনঃসংযোগ হচ্ছে..."),
   PERMISSION_REQUIRED("Microphone Permission Needed", "মাইক্রোফোন অনুমতি প্রয়োজন"),
   ERROR("Microphone Error", "মাইক্রোফোন সমস্যা"),
@@ -65,7 +66,7 @@ enum class BackgroundListeningState(val label: String, val bnLabel: String) {
 
 enum class ErrorRecoveryAction {
   RESUME_VAD_AFTER_SILENCE,
-  RESUME_OFFLINE_VAD,
+  PAUSE_FOR_NO_INTERNET,
   PERMISSION_REQUIRED,
   RECONNECT_WITH_BACKOFF,
 }
@@ -143,10 +144,14 @@ class JarvisForegroundService : Service() {
             publishMicUiState()
             refreshNotification()
           } else if (!userStopped && !recognizingNow && !_externalMicInUse.value) {
-            // Delay briefly for speaker reverb tail before resuming VAD (single tracked job)
-            scheduleTransition(ECHO_RESUME_DELAY_MS) {
-              if (!_assistantSpeakingGuard.value && !_externalMicInUse.value && !recognizingNow) {
-                beginLocalVadLoop()
+            if (!_hasInternet.value) {
+              pauseForNoInternet()
+            } else {
+              // Delay briefly for speaker reverb tail before resuming VAD (single tracked job)
+              scheduleTransition(ECHO_RESUME_DELAY_MS) {
+                if (!_assistantSpeakingGuard.value && !_externalMicInUse.value && !recognizingNow && _hasInternet.value) {
+                  beginLocalVadLoop()
+                }
               }
             }
           }
@@ -183,9 +188,13 @@ class JarvisForegroundService : Service() {
           publishMicUiState()
           refreshNotification()
         } else if (!userStopped && !recognizingNow && !_assistantSpeakingGuard.value) {
-          scheduleTransition(IN_APP_YIELD_RESUME_DELAY_MS) {
-            if (!_externalMicInUse.value && !_assistantSpeakingGuard.value && !recognizingNow) {
-              beginLocalVadLoop()
+          if (!_hasInternet.value) {
+            pauseForNoInternet()
+          } else {
+            scheduleTransition(IN_APP_YIELD_RESUME_DELAY_MS) {
+              if (!_externalMicInUse.value && !_assistantSpeakingGuard.value && !recognizingNow && _hasInternet.value) {
+                beginLocalVadLoop()
+              }
             }
           }
         }
@@ -258,7 +267,9 @@ class JarvisForegroundService : Service() {
     // Duplicate start while already active: update mode/language without resetting active capture to STARTING.
     if (!shouldStartNewServiceInstance(alreadyRunning = _isRunning.value, userStopped = userStopped)) {
       _lastError.value = null
-      if (!wakeEngine.isHardwareCapturing && !recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value) {
+      if (!_hasInternet.value) {
+        pauseForNoInternet()
+      } else if (!wakeEngine.isHardwareCapturing && !recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value) {
         beginLocalVadLoop()
       } else {
         refreshNotification()
@@ -268,12 +279,21 @@ class JarvisForegroundService : Service() {
 
     userStopped = false
     recoveryAttempt = 0
+    _userMicPreferenceOn.value = true
     _lastError.value = null
     _lastServiceReason.value = null
-    _listeningState.value = BackgroundListeningState.STARTING
+    val internetReady = readCurrentInternetConnected()
+    _hasInternet.value = internetReady
+    val initialState =
+      if (internetReady) BackgroundListeningState.STARTING
+      else BackgroundListeningState.PAUSED_NO_INTERNET
+    _listeningState.value = initialState
+    if (!internetReady) {
+      _lastServiceReason.value = MicrophoneStateController.NO_INTERNET_REASON
+    }
     publishMicUiState()
     JarvisBootReceiver.setBackgroundServicePersisted(this, true)
-    val initialNotification = buildStatusNotification(BackgroundListeningState.STARTING)
+    val initialNotification = buildStatusNotification(initialState)
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         ServiceCompat.startForeground(
@@ -299,13 +319,90 @@ class JarvisForegroundService : Service() {
 
     acquireSafeWakeLock()
     _isRunning.value = true
-    publishMicUiState()
-    beginLocalVadLoop()
+    if (internetReady) {
+      publishMicUiState()
+      beginLocalVadLoop()
+    } else {
+      pauseForNoInternet()
+    }
     return START_STICKY
   }
 
+  private fun pauseForNoInternet() {
+    cancelPendingTransitions()
+    recoveryAttempt = 0
+    wakeEngine.stop()
+    if (recognizingNow) {
+      speechEngine.stopListening()
+      recognizingNow = false
+      abandonAudioFocus()
+    }
+    _liveMicActive.value = false
+    _liveMicAmplitude.value = 0f
+    _liveMicDb.value = -60f
+    _lastPartialText.value = ""
+    _lastError.value = null
+    _listeningState.value = BackgroundListeningState.PAUSED_NO_INTERNET
+    _lastServiceReason.value = MicrophoneStateController.NO_INTERNET_REASON
+    publishMicUiState()
+    refreshNotification()
+  }
+
+  internal fun handleNetworkConnectivityChanged(connected: Boolean) {
+    val wasConnected = _hasInternet.value
+    _hasInternet.value = connected
+    if (!_isRunning.value || userStopped || !_userMicPreferenceOn.value) {
+      refreshNotification()
+      return
+    }
+    if (!connected) {
+      // Idempotent disconnect: release AudioRecord/SpeechRecognizer immediately, NO retry loops.
+      if (wasConnected || _liveMicActive.value || recognizingNow ||
+        _listeningState.value != BackgroundListeningState.PAUSED_NO_INTERNET
+      ) {
+        pauseForNoInternet()
+      }
+    } else {
+      // Idempotent reconnect: NEVER restart a healthy already-capturing listening session.
+      val alreadyHealthy =
+        wasConnected &&
+          (wakeEngine.isHardwareCapturing || recognizingNow) &&
+          _listeningState.value != BackgroundListeningState.PAUSED_NO_INTERNET
+      if (alreadyHealthy) {
+        refreshNotification()
+        return
+      }
+      if (!_assistantSpeakingGuard.value && !_externalMicInUse.value &&
+        !wakeEngine.isHardwareCapturing && !recognizingNow
+      ) {
+        val hasMicPerm =
+          ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) {
+          _listeningState.value = BackgroundListeningState.PERMISSION_REQUIRED
+          _liveMicActive.value = false
+          _lastServiceReason.value = "Microphone permission missing or revoked."
+          publishMicUiState()
+          refreshNotification()
+          return
+        }
+        recoveryAttempt = 0
+        _lastError.value = null
+        _lastServiceReason.value = "Internet reconnected — resuming listening."
+        _listeningState.value = BackgroundListeningState.STARTING
+        publishMicUiState()
+        refreshNotification()
+        beginLocalVadLoop()
+      }
+    }
+  }
+
   private fun beginLocalVadLoop() {
-    if (userStopped || recognizingNow || _assistantSpeakingGuard.value || _externalMicInUse.value) return
+    if (userStopped || !_userMicPreferenceOn.value || recognizingNow || _assistantSpeakingGuard.value || _externalMicInUse.value) return
+    if (!_hasInternet.value) {
+      pauseForNoInternet()
+      return
+    }
     if (_operatingMode.value == ListeningOperatingMode.MANUAL_MIC) {
       // One-tap permanent microphone keeps listening in WAKE_WORD mode unless explicitly stopped.
       _operatingMode.value = ListeningOperatingMode.WAKE_WORD
@@ -374,7 +471,11 @@ class JarvisForegroundService : Service() {
   }
 
   private fun scheduleControlledRecovery(reason: String) {
-    if (userStopped || !_isRunning.value) return
+    if (userStopped || !_isRunning.value || !_userMicPreferenceOn.value) return
+    if (!_hasInternet.value) {
+      pauseForNoInternet()
+      return
+    }
     val delayMs = computeRecoveryBackoffMs(recoveryAttempt)
     recoveryAttempt = (recoveryAttempt + 1).coerceAtMost(MAX_RECOVERY_ATTEMPT_INDEX)
     _liveMicActive.value = false
@@ -383,7 +484,7 @@ class JarvisForegroundService : Service() {
     publishMicUiState()
     refreshNotification()
     scheduleTransition(delayMs) {
-      if (!recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value) {
+      if (!recognizingNow && !_assistantSpeakingGuard.value && !_externalMicInUse.value && _hasInternet.value) {
         beginLocalVadLoop()
       }
     }
@@ -502,15 +603,15 @@ class JarvisForegroundService : Service() {
         ) {
           ErrorRecoveryAction.RESUME_VAD_AFTER_SILENCE -> {
             recoveryAttempt = 0
-            scheduleVadResume(delayMs = 320L)
+            if (!_hasInternet.value) {
+              pauseForNoInternet()
+            } else {
+              scheduleVadResume(delayMs = 320L)
+            }
           }
-          ErrorRecoveryAction.RESUME_OFFLINE_VAD -> {
-            recoveryAttempt = 0
-            _lastError.value = null
-            _lastServiceReason.value = "Internet disconnected — continuing local offline VAD listening."
-            publishMicUiState()
-            refreshNotification()
-            scheduleVadResume(delayMs = 800L)
+          ErrorRecoveryAction.PAUSE_FOR_NO_INTERNET -> {
+            _hasInternet.value = false
+            pauseForNoInternet()
           }
           ErrorRecoveryAction.PERMISSION_REQUIRED -> {
             _lastError.value = message
@@ -540,6 +641,7 @@ class JarvisForegroundService : Service() {
 
   private fun shutdownCleanly() {
     userStopped = true
+    _userMicPreferenceOn.value = false
     recognizingNow = false
     recoveryAttempt = 0
     cancelPendingTransitions()
@@ -721,15 +823,17 @@ class JarvisForegroundService : Service() {
       }
     val contentText =
       when {
+        state == BackgroundListeningState.PAUSED_NO_INTERNET ->
+          "OFF • No internet — waiting to reconnect"
         _assistantSpeakingGuard.value -> "SPEAKING • Echo Guard active"
         _processingActive.value -> "PROCESSING • Executing your command..."
         state == BackgroundListeningState.STARTING -> "STARTING • Initializing microphone..."
         state == BackgroundListeningState.LISTENING_VAD ->
-          "LISTENING ($modeTag • Local VAD) • ${_networkSummary.value}"
+          "ON • LISTENING ($modeTag • Local VAD) • ${_networkSummary.value}"
         state == BackgroundListeningState.VERIFYING_WAKE_WORD ->
-          "LISTENING • Verifying Wake Word 'JARVIS'..."
+          "ON • Verifying Wake Word 'JARVIS'..."
         state == BackgroundListeningState.RECOGNIZING ->
-          "LISTENING • Capturing voice command..."
+          "ON • Capturing voice command..."
         state == BackgroundListeningState.RECONNECTING ->
           "RECONNECTING • Waiting for microphone..."
         state == BackgroundListeningState.PAUSED_ECHO_GUARD ->
@@ -743,7 +847,12 @@ class JarvisForegroundService : Service() {
         else -> "MICROPHONE OFF"
       }
 
-    val titleState = _micUiState.value.label
+    val titleState =
+      when {
+        state == BackgroundListeningState.PAUSED_NO_INTERNET -> "OFF • NO INTERNET"
+        _micUiState.value == MicrophoneUiState.LISTENING -> "ON • LISTENING"
+        else -> _micUiState.value.label
+      }
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
       .setContentTitle("JARVIS • $titleState")
@@ -770,22 +879,37 @@ class JarvisForegroundService : Service() {
       val cb =
         object : ConnectivityManager.NetworkCallback() {
           override fun onAvailable(network: Network) {
-            _networkSummary.value = describeActiveNetwork(cm)
-            refreshNotification()
+            mainHandler.post {
+              _networkSummary.value = describeActiveNetwork(cm)
+              handleNetworkConnectivityChanged(readCurrentInternetConnected(cm))
+            }
           }
 
           override fun onLost(network: Network) {
-            _networkSummary.value = describeActiveNetwork(cm)
-            refreshNotification()
+            mainHandler.post {
+              _networkSummary.value = describeActiveNetwork(cm)
+              handleNetworkConnectivityChanged(readCurrentInternetConnected(cm))
+            }
           }
 
           override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            _networkSummary.value = describeActiveNetwork(cm)
+            mainHandler.post {
+              val hasInternetCap =
+                networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+              val isValidated =
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                  networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+              _networkSummary.value = describeActiveNetwork(cm)
+              handleNetworkConnectivityChanged(
+                MicrophoneStateController.hasUsableInternet(hasInternetCap, isValidated)
+              )
+            }
           }
         }
       cm.registerDefaultNetworkCallback(cb)
       networkCallback = cb
       _networkSummary.value = describeActiveNetwork(cm)
+      _hasInternet.value = readCurrentInternetConnected(cm)
     } catch (_: Throwable) {
       _networkSummary.value = "Local Telemetry Active"
     }
@@ -799,6 +923,19 @@ class JarvisForegroundService : Service() {
     } finally {
       networkCallback = null
     }
+  }
+
+  private fun readCurrentInternetConnected(
+    cm: ConnectivityManager? = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager,
+  ): Boolean {
+    cm ?: return false
+    val net = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(net) ?: return false
+    val hasInternetCap = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    val isValidated =
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    return MicrophoneStateController.hasUsableInternet(hasInternetCap, isValidated)
   }
 
   private fun describeActiveNetwork(cm: ConnectivityManager): String {
@@ -892,6 +1029,12 @@ class JarvisForegroundService : Service() {
     private val _networkSummary = MutableStateFlow("Local")
     val networkSummary: StateFlow<String> = _networkSummary.asStateFlow()
 
+    private val _hasInternet = MutableStateFlow(true)
+    val hasInternet: StateFlow<Boolean> = _hasInternet.asStateFlow()
+
+    private val _userMicPreferenceOn = MutableStateFlow(false)
+    val userMicPreferenceOn: StateFlow<Boolean> = _userMicPreferenceOn.asStateFlow()
+
     private val _recognizedCommands = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val recognizedCommands: SharedFlow<String> = _recognizedCommands.asSharedFlow()
 
@@ -912,25 +1055,13 @@ class JarvisForegroundService : Service() {
       isProcessing: Boolean,
       isSpeaking: Boolean,
     ): MicrophoneUiState =
-      when {
-        isSpeaking -> MicrophoneUiState.SPEAKING
-        !serviceRunning && !liveMicActive -> MicrophoneUiState.MICROPHONE_OFF
-        isProcessing -> MicrophoneUiState.PROCESSING
-        listeningState == BackgroundListeningState.RECONNECTING ||
-          listeningState == BackgroundListeningState.ERROR -> MicrophoneUiState.RECONNECTING
-        listeningState == BackgroundListeningState.PERMISSION_REQUIRED -> MicrophoneUiState.MICROPHONE_OFF
-        liveMicActive &&
-          listeningState in
-          listOf(
-            BackgroundListeningState.LISTENING_VAD,
-            BackgroundListeningState.VERIFYING_WAKE_WORD,
-            BackgroundListeningState.RECOGNIZING,
-          ) -> MicrophoneUiState.LISTENING
-        listeningState == BackgroundListeningState.PAUSED_ECHO_GUARD -> MicrophoneUiState.SPEAKING
-        serviceRunning && listeningState == BackgroundListeningState.STARTING -> MicrophoneUiState.STARTING
-        serviceRunning && !liveMicActive -> MicrophoneUiState.STARTING
-        else -> MicrophoneUiState.MICROPHONE_OFF
-      }
+      MicrophoneStateController.deriveUiState(
+        serviceRunning = serviceRunning,
+        liveMicActive = liveMicActive,
+        listeningState = listeningState,
+        isProcessing = isProcessing,
+        isSpeaking = isSpeaking,
+      )
 
     fun shouldStartNewServiceInstance(alreadyRunning: Boolean, userStopped: Boolean): Boolean =
       !alreadyRunning || userStopped
@@ -946,7 +1077,7 @@ class JarvisForegroundService : Service() {
       when {
         !hasMicPermission -> ErrorRecoveryAction.PERMISSION_REQUIRED
         isNoMatch -> ErrorRecoveryAction.RESUME_VAD_AFTER_SILENCE
-        isNetworkError -> ErrorRecoveryAction.RESUME_OFFLINE_VAD
+        isNetworkError -> ErrorRecoveryAction.PAUSE_FOR_NO_INTERNET
         else -> ErrorRecoveryAction.RECONNECT_WITH_BACKOFF
       }
 
@@ -1033,6 +1164,7 @@ class JarvisForegroundService : Service() {
       _operatingMode.value = operatingMode
       _continuousCommandMode.value = (operatingMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
       _activeLanguageModeFlow.value = languageMode
+      _userMicPreferenceOn.value = true
       _lastError.value = null
       _lastServiceReason.value = null
       JarvisBootReceiver.setBackgroundServicePersisted(context, true)
@@ -1057,6 +1189,7 @@ class JarvisForegroundService : Service() {
         true
       } catch (e: Throwable) {
         JarvisBootReceiver.setBackgroundServicePersisted(context, false)
+        _userMicPreferenceOn.value = false
         _lastError.value = e.localizedMessage ?: "Foreground microphone service blocked by Android OS."
         _lastServiceReason.value = _lastError.value
         _listeningState.value = BackgroundListeningState.ERROR
@@ -1068,6 +1201,7 @@ class JarvisForegroundService : Service() {
 
     fun stop(context: Context) {
       val stopSeq = commandSequence.incrementAndGet()
+      _userMicPreferenceOn.value = false
       JarvisBootReceiver.setBackgroundServicePersisted(context, false)
       try {
         val stopIntent =

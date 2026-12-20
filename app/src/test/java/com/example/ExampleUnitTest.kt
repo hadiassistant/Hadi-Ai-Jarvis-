@@ -1514,7 +1514,7 @@ class ExampleUnitTest {
       fgs.decideErrorRecoveryAction(isNoMatch = true, isNetworkError = false, hasMicPermission = true),
     )
     assertEquals(
-      com.example.service.ErrorRecoveryAction.RESUME_OFFLINE_VAD,
+      com.example.service.ErrorRecoveryAction.PAUSE_FOR_NO_INTERNET,
       fgs.decideErrorRecoveryAction(isNoMatch = false, isNetworkError = true, hasMicPermission = true),
     )
     assertEquals(
@@ -1568,6 +1568,16 @@ class ExampleUnitTest {
       ),
     )
     assertEquals(
+      com.example.service.MicrophoneUiState.MICROPHONE_OFF,
+      fgs.deriveMicrophoneUiState(
+        serviceRunning = true,
+        liveMicActive = false,
+        listeningState = com.example.service.BackgroundListeningState.PAUSED_NO_INTERNET,
+        isProcessing = false,
+        isSpeaking = false,
+      ),
+    )
+    assertEquals(
       com.example.service.MicrophoneUiState.RECONNECTING,
       fgs.deriveMicrophoneUiState(
         serviceRunning = true,
@@ -1585,5 +1595,166 @@ class ExampleUnitTest {
     assertEquals(4000L, fgs.computeRecoveryBackoffMs(3))
     assertEquals(5000L, fgs.computeRecoveryBackoffMs(4))
     assertEquals(5000L, fgs.computeRecoveryBackoffMs(50))
+  }
+
+  @Test
+  fun microphoneStateControllerHandlesManualOnOffInternetAndDuplicatePrevention() {
+    val snap = com.example.service.MicrophoneStateController.MicSnapshot()
+
+    // 1. Manual ON with internet & permission -> starts capture
+    val (onSnap, onEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        snap,
+        com.example.service.MicrophoneStateController.MicControlEvent.ManualOn(hasPermission = true, hasInternet = true),
+      )
+    assertTrue(onSnap.userPreferenceOn)
+    assertTrue(onSnap.serviceRunning)
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.START_CAPTURE, onEffect)
+    assertEquals(com.example.service.MicrophoneUiState.STARTING, onSnap.uiState)
+
+    // Hardware genuinely opens -> ON / LISTENING
+    val (listeningSnap, _) =
+      com.example.service.MicrophoneStateController.reduce(
+        onSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.HardwareCaptureChanged(true),
+      )
+    assertTrue(listeningSnap.hardwareCapturing)
+    assertEquals(com.example.service.MicrophoneUiState.LISTENING, listeningSnap.uiState)
+
+    // 10. Prevention of duplicate sessions: redundant ManualOn & NetworkRestored do NOT restart healthy session
+    val (dupOnSnap, dupOnEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        listeningSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.ManualOn(hasPermission = true, hasInternet = true),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, dupOnEffect)
+    assertEquals(com.example.service.MicrophoneUiState.LISTENING, dupOnSnap.uiState)
+
+    val (dupNetSnap, dupNetEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        listeningSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.NetworkRestored,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, dupNetEffect)
+    assertEquals(com.example.service.MicrophoneUiState.LISTENING, dupNetSnap.uiState)
+
+    // 9. Speaking pauses into Echo Guard; finishing speech resumes listening
+    val (speakSnap, speakEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        listeningSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.AssistantSpeakingChanged(true),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.PAUSE_FOR_ECHO_GUARD, speakEffect)
+    assertEquals(com.example.service.MicrophoneUiState.SPEAKING, speakSnap.uiState)
+    val (afterSpeakSnap, afterSpeakEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        speakSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.AssistantSpeakingChanged(false),
+      )
+    assertEquals(
+      com.example.service.MicrophoneStateController.MicSideEffect.SCHEDULE_VAD_RESUME_AFTER_SPEECH,
+      afterSpeakEffect,
+    )
+    assertFalse(afterSpeakSnap.isSpeaking)
+
+    // 3. Internet disconnection -> stops capture, shows OFF, keeps userPreferenceOn = true, NO retry loop
+    val (offlineSnap, offlineEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        listeningSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.NetworkLost,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.STOP_CAPTURE_NO_INTERNET, offlineEffect)
+    assertTrue(offlineSnap.userPreferenceOn)
+    assertFalse(offlineSnap.hasInternet)
+    assertFalse(offlineSnap.hardwareCapturing)
+    assertEquals(com.example.service.BackgroundListeningState.PAUSED_NO_INTERNET, offlineSnap.listeningState)
+    assertEquals(com.example.service.MicrophoneUiState.MICROPHONE_OFF, offlineSnap.uiState)
+    assertEquals(com.example.service.MicrophoneStateController.NO_INTERNET_REASON, offlineSnap.reason)
+
+    // Redundant NetworkLost while already paused offline -> NONE (no loop)
+    val (_, redundantLostEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        offlineSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.NetworkLost,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, redundantLostEffect)
+
+    // 4. Internet reconnection while userPreferenceOn = true -> automatically resumes capture
+    val (reconnectSnap, reconnectEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        offlineSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.NetworkRestored,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.START_CAPTURE, reconnectEffect)
+    assertTrue(reconnectSnap.hasInternet)
+    assertTrue(reconnectSnap.userPreferenceOn)
+
+    // 2. Manual OFF -> clears userPreferenceOn, stops service, displays OFF
+    val (offSnap, offEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        listeningSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.ManualOff,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.STOP_SERVICE_USER_OFF, offEffect)
+    assertFalse(offSnap.userPreferenceOn)
+    assertFalse(offSnap.serviceRunning)
+    assertFalse(offSnap.hardwareCapturing)
+    assertEquals(com.example.service.MicrophoneUiState.MICROPHONE_OFF, offSnap.uiState)
+
+    // 5. Manual OFF followed by internet disconnect & reconnection -> stays OFF (NEVER auto-resumes!)
+    val (offLostSnap, offLostEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        offSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.NetworkLost,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, offLostEffect)
+    val (offReconnectedSnap, offReconnectEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        offLostSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.NetworkRestored,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, offReconnectEffect)
+    assertFalse(offReconnectedSnap.userPreferenceOn)
+    assertFalse(offReconnectedSnap.serviceRunning)
+    assertEquals(com.example.service.MicrophoneUiState.MICROPHONE_OFF, offReconnectedSnap.uiState)
+  }
+
+  @Test
+  fun questionsVsPhoneCommandsRouteAccuratelyForAllUserExamples() {
+    val telemetry = LiveDeviceTelemetry()
+
+    // 8. Commands trigger concrete native Android actions
+    val yt = OfflineCommandProcessor.tryHandle("YouTube খোলো", telemetry)
+    assertTrue(yt.handledLocally)
+    assertEquals(PlannedActionType.NATIVE_OPEN_APP, yt.actions.first().type)
+    assertEquals("youtube", yt.actions.first().target)
+
+    val chrome = OfflineCommandProcessor.tryHandle("Chrome চালু করো", telemetry)
+    assertTrue(chrome.handledLocally)
+    assertEquals(PlannedActionType.NATIVE_OPEN_APP, chrome.actions.first().type)
+    assertEquals("chrome", chrome.actions.first().target)
+
+    val back = OfflineCommandProcessor.tryHandle("Back যাও", telemetry)
+    assertTrue(back.handledLocally)
+    assertEquals(PlannedActionType.NATIVE_GO_BACK, back.actions.first().type)
+
+    val brightDown = OfflineCommandProcessor.tryHandle("উজ্জ্বলতা কমাও", telemetry)
+    assertTrue(brightDown.handledLocally)
+    assertEquals(PlannedActionType.NATIVE_BRIGHTNESS_CONTROL, brightDown.actions.first().type)
+    assertEquals("DOWN", brightDown.actions.first().target)
+
+    val brightUp = OfflineCommandProcessor.tryHandle("increase brightness", telemetry)
+    assertTrue(brightUp.handledLocally)
+    assertEquals(PlannedActionType.NATIVE_BRIGHTNESS_CONTROL, brightUp.actions.first().type)
+    assertEquals("UP", brightUp.actions.first().target)
+
+    // 7. Questions & drafting requests must NOT execute phone commands — they route to AI answering
+    val weather = OfflineCommandProcessor.tryHandle("আজকের আবহাওয়া কেমন?", telemetry)
+    assertFalse("Weather question must route to AI answer, not a phone command", weather.handledLocally)
+    assertTrue(weather.actions.isEmpty())
+
+    val draftMsg = OfflineCommandProcessor.tryHandle("আমাকে একটা মেসেজ লিখে দাও", telemetry)
+    assertFalse("Message drafting request must prepare text via AI, not execute/send", draftMsg.handledLocally)
+    assertTrue(draftMsg.actions.isEmpty())
   }
 }

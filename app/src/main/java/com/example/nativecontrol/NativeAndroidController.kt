@@ -640,6 +640,74 @@ class NativeAndroidController(
     }
   }
 
+  fun controlBrightness(command: String): NativeActionResult {
+    return try {
+      val canWrite =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+          android.provider.Settings.System.canWrite(context)
+        } else {
+          true
+        }
+      if (!canWrite) {
+        try {
+          val manageIntent =
+            Intent(
+              android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS,
+              Uri.parse("package:${context.packageName}"),
+            ).apply {
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+          context.startActivity(manageIntent)
+        } catch (_: Throwable) {
+        }
+        return NativeActionResult(
+          succeeded = false,
+          message = "Modify system settings permission (WRITE_SETTINGS) is required to change screen brightness. Settings opened.",
+          missingPermissionHint = "WRITE_SETTINGS",
+        )
+      }
+      val resolver = context.contentResolver
+      val current =
+        android.provider.Settings.System.getInt(
+          resolver,
+          android.provider.Settings.System.SCREEN_BRIGHTNESS,
+          128,
+        ).coerceIn(0, 255)
+      val mode = command.trim().uppercase()
+      val next =
+        when (mode) {
+          "DOWN", "DECREASE", "REDUCE", "LOWER" -> (current - 51).coerceAtLeast(15)
+          "UP", "INCREASE", "RAISE" -> (current + 51).coerceAtMost(255)
+          "MIN", "LOW" -> 25
+          "MAX", "HIGH" -> 255
+          else -> return NativeActionResult(false, "Unsupported brightness command: \"$command\".")
+        }
+      try {
+        android.provider.Settings.System.putInt(
+          resolver,
+          android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE,
+          android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+        )
+      } catch (_: Throwable) {
+      }
+      android.provider.Settings.System.putInt(
+        resolver,
+        android.provider.Settings.System.SCREEN_BRIGHTNESS,
+        next,
+      )
+      val pct = ((next * 100f) / 255f).toInt().coerceIn(0, 100)
+      NativeActionResult(true, "Screen brightness adjusted to $pct%.")
+    } catch (e: SecurityException) {
+      NativeActionResult(
+        succeeded = false,
+        message = "Brightness change blocked by Android OS: ${e.localizedMessage}",
+        missingPermissionHint = "WRITE_SETTINGS",
+      )
+    } catch (e: Exception) {
+      NativeActionResult(false, "Brightness control failed: ${e.localizedMessage}")
+    }
+  }
+
   fun setFlashlight(enabled: Boolean): NativeActionResult {
     val hasFlash =
       try {

@@ -2057,6 +2057,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
       PlannedActionType.NATIVE_PREPARE_SOCIAL_POST -> "Confirm Comment / Social Post"
       PlannedActionType.NATIVE_VOLUME_CONTROL -> "Control Device Volume (${action.target.ifBlank { "STATUS" }})"
       PlannedActionType.NATIVE_FLASHLIGHT -> "Control Camera Flashlight (${action.target.ifBlank { "ON" }})"
+      PlannedActionType.NATIVE_BRIGHTNESS_CONTROL -> "Adjust Screen Brightness (${action.target.ifBlank { "DOWN" }})"
       PlannedActionType.NATIVE_SCREEN_INFO -> "Read Display Resolution & Brightness"
       PlannedActionType.NATIVE_TERMUX_RUN -> "Run Python in Termux (${action.target.ifBlank { "jarvis_hello.py" }})"
       PlannedActionType.NATIVE_TERMUX_REQUEST_DELETE -> "Confirm Script Deletion"
@@ -2529,6 +2530,17 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
           else if (!res.succeeded) res.message
           else null
         StepOutcome(res.succeeded, res.message, spokenFeedback = failFeedback)
+      }
+
+      PlannedActionType.NATIVE_BRIGHTNESS_CONTROL -> {
+        val dir = action.target.ifBlank { "DOWN" }
+        val res = nativeController.controlBrightness(dir)
+        val spoken =
+          if (preferBn) {
+            if (res.succeeded) "জি স্যার, স্ক্রিনের উজ্জ্বলতা পরিবর্তন করা হয়েছে। ${res.message}"
+            else "স্যার, উজ্জ্বলতা পরিবর্তন করা যায়নি: ${res.message}"
+          } else res.message
+        StepOutcome(res.succeeded, res.message, spokenFeedback = spoken)
       }
 
       PlannedActionType.NATIVE_SCREEN_INFO -> {

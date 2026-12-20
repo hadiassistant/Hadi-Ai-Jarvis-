@@ -400,14 +400,24 @@ fun ShowroomOverviewScreen(
           .padding(horizontal = 20.dp, vertical = 16.dp),
     ) {
       val micUiState = state.micUiState
+      val isOfflineWaiting =
+        micUiState == com.example.service.MicrophoneUiState.MICROPHONE_OFF &&
+          state.micStatusReason?.contains("internet", ignoreCase = true) == true
       val micBadgeColor =
-        when (micUiState) {
-          com.example.service.MicrophoneUiState.LISTENING -> Color(0xFF86EFAC)
-          com.example.service.MicrophoneUiState.PROCESSING,
-          com.example.service.MicrophoneUiState.SPEAKING,
-          com.example.service.MicrophoneUiState.STARTING -> JarvisColors.SolarFilament
-          com.example.service.MicrophoneUiState.RECONNECTING -> Color(0xFFFBBF24)
-          com.example.service.MicrophoneUiState.MICROPHONE_OFF -> JarvisColors.TextSecondary
+        when {
+          micUiState == com.example.service.MicrophoneUiState.LISTENING -> Color(0xFF86EFAC)
+          micUiState == com.example.service.MicrophoneUiState.PROCESSING ||
+            micUiState == com.example.service.MicrophoneUiState.SPEAKING ||
+            micUiState == com.example.service.MicrophoneUiState.STARTING -> JarvisColors.SolarFilament
+          micUiState == com.example.service.MicrophoneUiState.RECONNECTING || isOfflineWaiting -> Color(0xFFFBBF24)
+          else -> JarvisColors.TextSecondary
+        }
+      val micBadgeText =
+        when {
+          micUiState == com.example.service.MicrophoneUiState.LISTENING -> "ON • LISTENING"
+          isOfflineWaiting -> "OFF • NO INTERNET"
+          micUiState == com.example.service.MicrophoneUiState.MICROPHONE_OFF -> "OFF"
+          else -> micUiState.label
         }
 
       Column(
@@ -442,7 +452,7 @@ fun ShowroomOverviewScreen(
                     .background(micBadgeColor)
               )
               Text(
-                text = micUiState.label,
+                text = micBadgeText,
                 fontFamily = JetBrainsMonoFontFamily,
                 fontSize = 8.5.sp,
                 letterSpacing = 0.7.sp,

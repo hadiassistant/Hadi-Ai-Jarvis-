@@ -270,4 +270,75 @@ class ExampleRobolectricTest {
       com.example.service.JarvisForegroundService.stop(app)
     }
   }
+
+  @Test
+  fun `foreground service pauses on internet loss resumes on reconnect and respects manual off`() {
+    val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+    val shadowApp = org.robolectric.Shadows.shadowOf(app)
+    shadowApp.grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    val controller = org.robolectric.Robolectric.buildService(com.example.service.JarvisForegroundService::class.java)
+    val service = controller.create().get()
+    val prefs = app.getSharedPreferences(com.example.service.JarvisBootReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+
+    try {
+      val startIntent =
+        android.content.Intent(app, com.example.service.JarvisForegroundService::class.java).apply {
+          putExtra(com.example.service.JarvisForegroundService.EXTRA_LANGUAGE_MODE, com.example.model.SpeechLanguageMode.BENGALI.name)
+          putExtra(com.example.service.JarvisForegroundService.EXTRA_OPERATING_MODE, com.example.service.ListeningOperatingMode.WAKE_WORD.name)
+        }
+      service.onStartCommand(startIntent, 0, 1)
+      assertTrue(com.example.service.JarvisForegroundService.isRunning.value)
+      assertTrue(com.example.service.JarvisForegroundService.userMicPreferenceOn.value)
+
+      // Internet disconnect -> stops capture, shows OFF, preserves userMicPreferenceOn and persisted pref
+      service.handleNetworkConnectivityChanged(false)
+      assertFalse(com.example.service.JarvisForegroundService.hasInternet.value)
+      assertFalse(com.example.service.JarvisForegroundService.liveMicActive.value)
+      assertEquals(
+        com.example.service.BackgroundListeningState.PAUSED_NO_INTERNET,
+        com.example.service.JarvisForegroundService.listeningState.value,
+      )
+      assertEquals(
+        com.example.service.MicrophoneUiState.MICROPHONE_OFF,
+        com.example.service.JarvisForegroundService.micUiState.value,
+      )
+      assertTrue(com.example.service.JarvisForegroundService.userMicPreferenceOn.value)
+      assertTrue(prefs.getBoolean(com.example.service.JarvisBootReceiver.KEY_BG_SERVICE_ENABLED, false))
+
+      // Internet reconnect -> automatically resumes (exits PAUSED_NO_INTERNET) because user preference is ON
+      service.handleNetworkConnectivityChanged(true)
+      assertTrue(com.example.service.JarvisForegroundService.hasInternet.value)
+      assertTrue(com.example.service.JarvisForegroundService.isRunning.value)
+      assertTrue(
+        com.example.service.JarvisForegroundService.listeningState.value !=
+          com.example.service.BackgroundListeningState.PAUSED_NO_INTERNET
+      )
+
+      // Manual OFF -> clears preference, stops service, displays OFF
+      service.onStartCommand(
+        android.content.Intent(app, com.example.service.JarvisForegroundService::class.java).apply {
+          action = com.example.service.JarvisForegroundService.ACTION_STOP
+        },
+        0,
+        2,
+      )
+      assertFalse(com.example.service.JarvisForegroundService.isRunning.value)
+      assertFalse(com.example.service.JarvisForegroundService.userMicPreferenceOn.value)
+      assertFalse(prefs.getBoolean(com.example.service.JarvisBootReceiver.KEY_BG_SERVICE_ENABLED, true))
+
+      // Internet loss + return after manual OFF must NEVER auto-resume microphone
+      service.handleNetworkConnectivityChanged(false)
+      service.handleNetworkConnectivityChanged(true)
+      assertFalse(com.example.service.JarvisForegroundService.isRunning.value)
+      assertFalse(com.example.service.JarvisForegroundService.userMicPreferenceOn.value)
+      assertEquals(
+        com.example.service.MicrophoneUiState.MICROPHONE_OFF,
+        com.example.service.JarvisForegroundService.micUiState.value,
+      )
+    } finally {
+      controller.destroy()
+      com.example.service.JarvisForegroundService.stop(app)
+    }
+  }
 }

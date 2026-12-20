@@ -565,8 +565,13 @@ object OfflineCommandProcessor {
       "পিছনে" in norm ||
         "পেছনে" in norm ||
         "ব্যাক করো" in norm ||
+        "ব্যাক যাও" in norm ||
+        "back যাও" in norm ||
+        "back করো" in norm ||
         "আগের পেজ" in norm ||
+        "আগের স্ক্রিনে" in norm ||
         "go back" in norm ||
+        (containsAsciiWord(norm, "back") && ("যাও" in norm || "go" in norm)) ||
         "back" == norm
     ) {
       return OfflineDecision(
@@ -842,6 +847,39 @@ object OfflineCommandProcessor {
       )
     }
 
+    // 9.75 Brightness Control ("উজ্জ্বলতা কমাও", "ব্রাইটনেস বাড়াও", "reduce brightness")
+    val mentionsBrightnessWord =
+      "উজ্জ্বলতা" in norm ||
+        "ব্রাইটনেস" in norm ||
+        "স্ক্রিনের আলো" in norm ||
+        containsAsciiWord(norm, "brightness")
+    val brightnessDown =
+      mentionsBrightnessWord &&
+        ("কমাও" in norm || "কমান" in norm || "কম করো" in norm || "কমিয়ে" in norm || "কমিয়ে" in norm ||
+          containsAsciiWord(norm, "reduce") || containsAsciiWord(norm, "decrease") ||
+          containsAsciiWord(norm, "lower") || containsAsciiWord(norm, "down") || containsAsciiWord(norm, "dim"))
+    val brightnessUp =
+      mentionsBrightnessWord &&
+        ("বাড়াও" in norm || "বাড়াও" in norm || "বাড়ান" in norm || "বাড়ান" in norm || "বেশি করো" in norm ||
+          containsAsciiWord(norm, "increase") || containsAsciiWord(norm, "raise") || containsAsciiWord(norm, "up"))
+    if (brightnessDown || brightnessUp) {
+      val target = if (brightnessDown) "DOWN" else "UP"
+      return OfflineDecision(
+        handledLocally = true,
+        reply =
+          if (preferBengali) {
+            if (brightnessDown) "জি স্যার, স্ক্রিনের উজ্জ্বলতা কমানোর চেষ্টা করছি।"
+            else "জি স্যার, স্ক্রিনের উজ্জ্বলতা বাড়ানোর চেষ্টা করছি।"
+          } else {
+            if (brightnessDown) "Reducing screen brightness where permitted, Sir."
+            else "Increasing screen brightness where permitted, Sir."
+          },
+        relevantTabNumber = 9,
+        actions = listOf(JarvisPlannedAction(PlannedActionType.NATIVE_BRIGHTNESS_CONTROL, target = target)),
+        updatedContext = context.copy(lastTopic = "brightness", pendingClarification = null),
+      )
+    }
+
     // 9.8 Screen Info
     if (
       ("স্ক্রিন" in norm && ("তথ্য" in norm || "রেজুলেশন" in norm || "ব্রাইটনেস" in norm || "আলো" in norm || "রিফ্রেশ" in norm || "কত" in norm || "দেখাও" in norm)) ||
@@ -1029,6 +1067,11 @@ object OfflineCommandProcessor {
         "প্ল্যান লিখে",
         "ইমেইল লিখে",
         "ইমেইল লেখ",
+        "মেসেজ লিখে",
+        "মেসেজ লেখ",
+        "বার্তা লিখে",
+        "বার্তা লেখ",
+        "লিখে দাও",
         "চিঠি লিখে",
         "রচনা",
         "গল্প লেখ",
@@ -1057,6 +1100,9 @@ object OfflineCommandProcessor {
         "কাকে বলে",
         "business plan",
         "write an email",
+        "write a message",
+        "draft a message",
+        "compose a message",
         "write a ",
         "debug",
         "explain",
