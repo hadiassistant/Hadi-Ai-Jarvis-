@@ -7,8 +7,10 @@ import android.util.Log
 import com.example.model.VoiceGender
 import com.example.model.VoiceProviderKind
 import com.example.model.isValidAuthorizedVoiceId
+import com.example.audio.JarvisSpeechEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
@@ -18,7 +20,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
 import java.net.URL
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 private const val TAG = "ElevenLabsProxyVoice"
 
@@ -96,84 +101,140 @@ class ElevenLabsProxyVoiceProvider(
           }
 
           val effectiveLangTag = request.languageTag.ifBlank { request.profile.languageTag }.ifBlank { "bn-BD" }
-          val payload =
-            JSONObject().apply {
-              put("profileId", request.profile.profileId)
-              put("gender", request.profile.gender.name)
-              put("voiceId", request.profile.voiceId.trim())
-              put("modelId", request.profile.modelId.ifBlank { "eleven_multilingual_v2" })
-              put("text", request.text)
-              put("ssml", request.ssml)
-              put("languageTag", effectiveLangTag)
-              put("emotion", request.emotion.name)
-              put("stability", request.emotion.elevenLabsStability.toDouble())
-              put("similarityBoost", 0.88)
-              put("style", request.emotion.elevenLabsStyle.toDouble())
-              put("speed", request.speedMultiplier.coerceIn(0.7f, 1.2f).toDouble())
-            }
-          val reqBody =
-            payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+          val chunks = JarvisSpeechEngine.splitIntoSpeechChunks(request.text, maxLen = 900)
+          if (chunks.isEmpty()) {
+            return@withContext SynthesisOutcome.Failed(
+              providerId = kind.providerId,
+              reasonCode = "EMPTY_TEXT",
+              preservedVoiceId = request.profile.voiceId,
+              errorMessage = "বলার মতো কোনো টেক্সট পাওয়া যায়নি।",
+              isTransient = false,
+            )
+          }
 
-          // Try real-time streaming endpoint first; only fall back to standard /tts on SAME proxy & SAME voiceId
-          val endpoints = listOf("$baseUrl/tts/stream" to true, "$baseUrl/tts" to false)
+          var startedSpeaking = false
+          var usedStreamEndpoint = false
           var lastError = ""
           var transient = true
 
-          for ((endpoint, isStreamEndpoint) in endpoints) {
-            if (interrupted) {
-              return@withContext SynthesisOutcome.Failed(
-                providerId = kind.providerId,
-                reasonCode = "INTERRUPTED",
-                preservedVoiceId = request.profile.voiceId,
-                errorMessage = "ব্যবহারকারী কথা বলায় ভয়েস আউটপুট থামানো হয়েছে।",
-                isTransient = true,
-              )
-            }
+          try {
+            for (chunkText in chunks) {
+              if (interrupted) {
+                return@withContext SynthesisOutcome.Failed(
+                  providerId = kind.providerId,
+                  reasonCode = "INTERRUPTED",
+                  preservedVoiceId = request.profile.voiceId,
+                  errorMessage = "ব্যবহারকারী কথা বলায় ভয়েস আউটপুট থামানো হয়েছে।",
+                  isTransient = true,
+                )
+              }
 
-            val reqBuilder =
-              Request.Builder()
-                .url(endpoint)
-                .post(reqBody)
-                .header("Accept", "audio/mpeg, audio/wav")
-                .header("X-Jarvis-Voice-Strict", "true")
-                .header("X-Jarvis-Profile-Id", request.profile.profileId)
-            val authToken = clientAuthTokenProvider().trim()
-            if (authToken.isNotEmpty()) {
-              reqBuilder.header("Authorization", "Bearer $authToken")
-            }
-
-            val call = client.newCall(reqBuilder.build())
-            activeCall = call
-            try {
-              call.execute().use { resp ->
-                if (resp.code == 404 && isStreamEndpoint) {
-                  // Server only exposes /tts — try standard endpoint with exact same locked voiceId
-                  return@use
+              val payload =
+                JSONObject().apply {
+                  put("profileId", request.profile.profileId)
+                  put("gender", request.profile.gender.name)
+                  put("voiceId", request.profile.voiceId.trim())
+                  put("modelId", request.profile.modelId.ifBlank { "eleven_multilingual_v2" })
+                  put("text", chunkText)
+                  put("ssml", if (chunks.size == 1) request.ssml else chunkText)
+                  put("languageTag", effectiveLangTag)
+                  put("emotion", request.emotion.name)
+                  put("stability", request.emotion.elevenLabsStability.toDouble())
+                  put("similarityBoost", 0.88)
+                  put("style", request.emotion.elevenLabsStyle.toDouble())
+                  put("speed", request.speedMultiplier.coerceIn(0.7f, 1.2f).toDouble())
                 }
-                if (!resp.isSuccessful) {
-                  val code = resp.code
-                  transient = code == 429 || code == 502 || code == 503 || code == 504
-                  val serverMsg =
-                    try {
-                      JSONObject(resp.body?.string().orEmpty()).optString("error", resp.message)
-                    } catch (_: Throwable) {
-                      resp.message
+              val reqBody =
+                payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+
+              val endpoints = listOf("$baseUrl/tts/stream" to true, "$baseUrl/tts" to false)
+              var chunkPlayed = false
+
+              for ((endpoint, isStreamEndpoint) in endpoints) {
+                if (interrupted) {
+                  return@withContext SynthesisOutcome.Failed(
+                    providerId = kind.providerId,
+                    reasonCode = "INTERRUPTED",
+                    preservedVoiceId = request.profile.voiceId,
+                    errorMessage = "ব্যবহারকারী কথা বলায় ভয়েস আউটপুট থামানো হয়েছে।",
+                    isTransient = true,
+                  )
+                }
+
+                val reqBuilder =
+                  Request.Builder()
+                    .url(endpoint)
+                    .post(reqBody)
+                    .header("Accept", "audio/mpeg, audio/wav")
+                    .header("X-Jarvis-Voice-Strict", "true")
+                    .header("X-Jarvis-Profile-Id", request.profile.profileId)
+                val authToken = clientAuthTokenProvider().trim()
+                if (authToken.isNotEmpty()) {
+                  reqBuilder.header("Authorization", "Bearer $authToken")
+                }
+
+                val call = client.newCall(reqBuilder.build())
+                activeCall = call
+                try {
+                  call.execute().use { resp ->
+                    if (resp.code == 404 && isStreamEndpoint) {
+                      return@use
                     }
-                  lastError = "HTTP $code: $serverMsg"
-                  if (!transient || !isStreamEndpoint) {
-                    return@withContext SynthesisOutcome.Failed(
-                      providerId = kind.providerId,
-                      reasonCode = "HTTP_$code",
-                      preservedVoiceId = request.profile.voiceId,
-                      errorMessage =
-                        "স্যার, আমার অনুমোদিত ভয়েসটি বর্তমানে পাওয়া যাচ্ছে না। ($lastError — অন্য কোনো Default ভয়েস ব্যবহার করা হয়নি।)",
-                      isTransient = transient,
-                    )
+                    if (!resp.isSuccessful) {
+                      val code = resp.code
+                      transient = code == 429 || code == 502 || code == 503 || code == 504
+                      val serverMsg =
+                        try {
+                          JSONObject(resp.body?.string().orEmpty()).optString("error", resp.message)
+                        } catch (_: Throwable) {
+                          resp.message
+                        }
+                      lastError = "HTTP $code: $serverMsg"
+                      if (!transient || !isStreamEndpoint) {
+                        return@withContext SynthesisOutcome.Failed(
+                          providerId = kind.providerId,
+                          reasonCode = "HTTP_$code",
+                          preservedVoiceId = request.profile.voiceId,
+                          errorMessage =
+                            "স্যার, আমার অনুমোদিত ভয়েসটি বর্তমানে পাওয়া যাচ্ছে না। ($lastError — অন্য কোনো Default ভয়েস ব্যবহার করা হয়নি।)",
+                          isTransient = transient,
+                        )
+                      }
+                    } else {
+                      val bytes = resp.body?.bytes()
+                      val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                      if (interrupted) {
+                        return@withContext SynthesisOutcome.Failed(
+                          providerId = kind.providerId,
+                          reasonCode = "INTERRUPTED",
+                          preservedVoiceId = request.profile.voiceId,
+                          errorMessage = "ভয়েস আউটপুট থামানো হয়েছে।",
+                          isTransient = true,
+                        )
+                      }
+                      if (bytes == null || bytes.size < 256) {
+                        lastError = "খালি অডিও ডেটা"
+                        return@withContext SynthesisOutcome.Failed(
+                          providerId = kind.providerId,
+                          reasonCode = "EMPTY_AUDIO",
+                          preservedVoiceId = request.profile.voiceId,
+                          errorMessage =
+                            "স্যার, আমার অনুমোদিত ভয়েসটি বর্তমানে পাওয়া যাচ্ছে না। (প্রক্সি থেকে খালি অডিও এসেছে।)",
+                          isTransient = true,
+                        )
+                      }
+                      if (!startedSpeaking) {
+                        startedSpeaking = true
+                        onSpeakingChanged(true)
+                        onAmplitudeChanged(0.55f)
+                      }
+                      usedStreamEndpoint = usedStreamEndpoint || isStreamEndpoint
+                      val ext = if ("wav" in contentType) "wav" else "mp3"
+                      chunkPlayed = playAudioBytesAndAwait(bytes, request.volume, ext)
+                    }
                   }
-                } else {
-                  val bytes = resp.body?.bytes()
-                  val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                  if (interrupted) {
+                } catch (e: Exception) {
+                  if (interrupted || call.isCanceled()) {
                     return@withContext SynthesisOutcome.Failed(
                       providerId = kind.providerId,
                       reasonCode = "INTERRUPTED",
@@ -182,55 +243,47 @@ class ElevenLabsProxyVoiceProvider(
                       isTransient = true,
                     )
                   }
-                  if (bytes == null || bytes.size < 256) {
-                    lastError = "খালি অডিও ডেটা"
-                    return@withContext SynthesisOutcome.Failed(
-                      providerId = kind.providerId,
-                      reasonCode = "EMPTY_AUDIO",
-                      preservedVoiceId = request.profile.voiceId,
-                      errorMessage =
-                        "স্যার, আমার অনুমোদিত ভয়েসটি বর্তমানে পাওয়া যাচ্ছে না। (প্রক্সি থেকে খালি অডিও এসেছে।)",
-                      isTransient = true,
-                    )
-                  }
-                  val ext = if ("wav" in contentType) "wav" else "mp3"
-                  playAudioBytes(bytes, request.volume, ext)
-                  return@withContext SynthesisOutcome.Started(
+                  Log.w(TAG, "Authorized voice proxy request failed ($endpoint)", e)
+                  lastError = e.localizedMessage ?: e.javaClass.simpleName
+                  transient = true
+                  if (isStreamEndpoint) delay(350L)
+                } finally {
+                  if (activeCall === call) activeCall = null
+                }
+                if (chunkPlayed || interrupted) break
+              }
+
+              if (!chunkPlayed) {
+                if (interrupted) {
+                  return@withContext SynthesisOutcome.Failed(
                     providerId = kind.providerId,
-                    usedVoiceId = request.profile.voiceId,
-                    streamed = isStreamEndpoint,
-                    detail =
-                      "${request.profile.displayName} • ${kind.label} • $effectiveLangTag • ${if (isStreamEndpoint) "Stream" else "TTS"}",
+                    reasonCode = "INTERRUPTED",
+                    preservedVoiceId = request.profile.voiceId,
+                    errorMessage = "ভয়েস আউটপুট থামানো হয়েছে।",
+                    isTransient = true,
                   )
                 }
-              }
-            } catch (e: Exception) {
-              if (interrupted || call.isCanceled()) {
                 return@withContext SynthesisOutcome.Failed(
                   providerId = kind.providerId,
-                  reasonCode = "INTERRUPTED",
+                  reasonCode = "NETWORK_ERROR",
                   preservedVoiceId = request.profile.voiceId,
-                  errorMessage = "ভয়েস আউটপুট থামানো হয়েছে।",
-                  isTransient = true,
+                  errorMessage =
+                    "স্যার, আমার অনুমোদিত ভয়েসটি বর্তমানে পাওয়া যাচ্ছে না। ($lastError — অন্য কোনো Default ভয়েস ব্যবহার করা হয়নি।)",
+                  isTransient = transient,
                 )
               }
-              Log.w(TAG, "Authorized voice proxy request failed ($endpoint)", e)
-              lastError = e.localizedMessage ?: e.javaClass.simpleName
-              transient = true
-              if (isStreamEndpoint) delay(350L)
-            } finally {
-              if (activeCall === call) activeCall = null
             }
-          }
 
-          SynthesisOutcome.Failed(
-            providerId = kind.providerId,
-            reasonCode = "NETWORK_ERROR",
-            preservedVoiceId = request.profile.voiceId,
-            errorMessage =
-              "স্যার, আমার অনুমোদিত ভয়েসটি বর্তমানে পাওয়া যাচ্ছে না। ($lastError — অন্য কোনো Default ভয়েস ব্যবহার করা হয়নি।)",
-            isTransient = transient,
-          )
+            SynthesisOutcome.Started(
+              providerId = kind.providerId,
+              usedVoiceId = request.profile.voiceId,
+              streamed = usedStreamEndpoint,
+              detail =
+                "${request.profile.displayName} • ${kind.label} • $effectiveLangTag • ${chunks.size} part(s)",
+            )
+          } finally {
+            stopPlayback(notifySpeakingChanged = startedSpeaking)
+          }
         }
 
       override fun stop() {
@@ -371,62 +424,73 @@ class ElevenLabsProxyVoiceProvider(
       }
     }
 
-  private fun playAudioBytes(bytes: ByteArray, volume: Float, extension: String) {
-    stopPlayback()
-    if (interrupted) return
-    val tmp = File(context.cacheDir, "jarvis_authorized_voice.$extension")
+  private suspend fun playAudioBytesAndAwait(
+    bytes: ByteArray,
+    volume: Float,
+    extension: String,
+  ): Boolean {
+    if (interrupted) return false
+    val tmp = File(context.cacheDir, "jarvis_authorized_voice_${UUID.randomUUID()}.$extension")
     tmp.writeBytes(bytes)
-    var mp: MediaPlayer? = null
-    try {
-      val created =
-        MediaPlayer().apply {
-          setAudioAttributes(
-            AudioAttributes.Builder()
-              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-              .setUsage(AudioAttributes.USAGE_ASSISTANT)
-              .build()
-          )
-          setDataSource(tmp.absolutePath)
-          val clamped = volume.coerceIn(0.05f, 1.0f)
-          setVolume(clamped, clamped)
-          setOnCompletionListener {
-            stopPlayback()
-          }
-          setOnErrorListener { _, _, _ ->
-            stopPlayback()
-            true
-          }
-          prepare()
-        }
-      mp = created
-      synchronized(playerLock) {
-        if (interrupted) {
-          try {
-            created.release()
-          } catch (_: Throwable) {
-          }
+    return suspendCancellableCoroutine { cont ->
+      val resumed = AtomicBoolean(false)
+      fun finish(ok: Boolean) {
+        if (resumed.compareAndSet(false, true)) {
+          stopPlayback(notifySpeakingChanged = false)
           deleteTempFileQuietly(tmp)
-          return
+          if (cont.isActive) cont.resume(ok)
         }
-        activePlayer = created
-        activeTempFile = tmp
-        onSpeakingChanged(true)
-        onAmplitudeChanged(0.55f)
-        created.start()
       }
-    } catch (e: Throwable) {
+      var mp: MediaPlayer? = null
       try {
-        mp?.release()
+        val created =
+          MediaPlayer().apply {
+            setAudioAttributes(
+              AudioAttributes.Builder()
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .build()
+            )
+            setDataSource(tmp.absolutePath)
+            val clamped = volume.coerceIn(0.05f, 1.0f)
+            setVolume(clamped, clamped)
+            setOnCompletionListener { finish(ok = true) }
+            setOnErrorListener { _, _, _ ->
+              finish(ok = false)
+              true
+            }
+            prepare()
+          }
+        mp = created
+        synchronized(playerLock) {
+          if (interrupted) {
+            try {
+              created.release()
+            } catch (_: Throwable) {
+            }
+            deleteTempFileQuietly(tmp)
+            if (resumed.compareAndSet(false, true) && cont.isActive) cont.resume(false)
+            return@suspendCancellableCoroutine
+          }
+          activePlayer = created
+          activeTempFile = tmp
+          created.start()
+        }
+        cont.invokeOnCancellation {
+          finish(ok = false)
+        }
       } catch (_: Throwable) {
+        try {
+          mp?.release()
+        } catch (_: Throwable) {
+        }
+        deleteTempFileQuietly(tmp)
+        if (resumed.compareAndSet(false, true) && cont.isActive) cont.resume(false)
       }
-      deleteTempFileQuietly(tmp)
-      onAmplitudeChanged(0f)
-      onSpeakingChanged(false)
-      throw e
     }
   }
 
-  private fun stopPlayback() {
+  private fun stopPlayback(notifySpeakingChanged: Boolean = true) {
     val player: MediaPlayer?
     val tempFile: File?
     synchronized(playerLock) {
@@ -446,8 +510,10 @@ class ElevenLabsProxyVoiceProvider(
       }
     }
     deleteTempFileQuietly(tempFile)
-    onAmplitudeChanged(0f)
-    onSpeakingChanged(false)
+    if (notifySpeakingChanged) {
+      onAmplitudeChanged(0f)
+      onSpeakingChanged(false)
+    }
   }
 
   private fun deleteTempFileQuietly(file: File?) {

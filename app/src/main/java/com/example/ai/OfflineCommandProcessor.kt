@@ -11,6 +11,7 @@ enum class ClarificationType {
 
 data class ConversationContext(
   val lastApp: String = "",
+  val lastLaunchedPackage: String = "",
   val lastTopic: String = "",
   val lastYouTubeQuery: String = "",
   val pendingClarification: ClarificationType? = null,
@@ -19,6 +20,7 @@ data class ConversationContext(
   fun toSummaryString(): String =
     buildList {
       if (lastApp.isNotBlank()) add("LastApp=$lastApp")
+      if (lastLaunchedPackage.isNotBlank()) add("LastPackage=$lastLaunchedPackage")
       if (lastTopic.isNotBlank()) add("LastTopic=$lastTopic")
       if (lastYouTubeQuery.isNotBlank()) add("LastYouTubeQuery=\"$lastYouTubeQuery\"")
       if (pendingClarification != null) add("PendingClarification=${pendingClarification.name}")
@@ -69,7 +71,7 @@ object OfflineCommandProcessor {
         target = "youtube",
         bnLabel = "ইউটিউব",
         tabNumber = 7,
-        aliases = listOf("youtube", "ইউটিউব", "ইউ টিউব", "ইউটুব", "ইয়ুটিউব"),
+        aliases = listOf("youtube", "ইউটিউব", "ইউ টিউব", "ইউটুব", "ইয়ুটিউব", "ইয়ুটিউব"),
       ),
       AppAlias(
         target = "whatsapp",
@@ -627,12 +629,60 @@ object OfflineCommandProcessor {
         updatedContext = context.copy(pendingClarification = null),
       )
     }
+    if (
+      "কুইক সেটিংস" in norm ||
+        "quick settings" in norm ||
+        "open quick settings" in norm ||
+        "কন্ট্রোল প্যানেল" in norm
+    ) {
+      return OfflineDecision(
+        handledLocally = true,
+        reply =
+          if (preferBengali) "জি স্যার, ফোনের কুইক সেটিংস প্যানেল খুলে দিচ্ছি।"
+          else "Opening Android Quick Settings panel, Sir.",
+        relevantTabNumber = 9,
+        actions = listOf(JarvisPlannedAction(PlannedActionType.NATIVE_OPEN_QUICK_SETTINGS)),
+        updatedContext = context.copy(lastTopic = "quick_settings", pendingClarification = null),
+      )
+    }
     if ("স্ক্রিন লক" in norm || "ফোন লক" in norm || "lock screen" in norm || "lock my phone" in norm || "lock phone" in norm) {
       return OfflineDecision(
         handledLocally = true,
         reply = "জি স্যার, স্ক্রিন লক করার আগে আপনার নিশ্চিতকরণ চাইছি।",
         relevantTabNumber = 9,
         actions = listOf(JarvisPlannedAction(PlannedActionType.NATIVE_LOCK_SCREEN)),
+        updatedContext = context.copy(pendingClarification = null),
+      )
+    }
+
+    // 9.1 Safety guard: never auto-execute financial operations, purchases, or irreversible deletions
+    val isSensitiveFinancialOrPurchase =
+      "টাকা পাঠা" in norm ||
+        "পেমেন্ট কর" in norm ||
+        "বিকাশ থেকে পাঠা" in norm ||
+        "নগদ থেকে পাঠা" in norm ||
+        "কিনে ফেল" in norm ||
+        "অর্ডার কর" in norm ||
+        "ফাইল ডিলিট" in norm ||
+        "সব মুছে" in norm ||
+        "pay now" in norm ||
+        "send money" in norm ||
+        "transfer money" in norm ||
+        "buy now" in norm ||
+        "place order" in norm ||
+        "purchase " in norm
+    if (isSensitiveFinancialOrPurchase) {
+      return OfflineDecision(
+        handledLocally = true,
+        reply =
+          if (preferBengali) {
+            "স্যার, নিরাপত্তা কারণে আর্থিক লেনদেন, পেমেন্ট, কেনাকাটা বা স্থায়ীভাবে ফাইল মোছার কাজ আমি আপনার সরাসরি নিশ্চিতকরণ ছাড়া স্বয়ংক্রিয়ভাবে করি না। অনুগ্রহ করে সংশ্লিষ্ট অ্যাপে নিজে যাচাই ও সম্পন্ন করুন।"
+          } else {
+            "For your security, I will not automatically execute financial transfers, payments, purchases, or permanent deletions without your direct confirmation inside the app, Sir."
+          },
+        relevantTabNumber = 9,
+        actions = emptyList(),
+        needsClarification = true,
         updatedContext = context.copy(pendingClarification = null),
       )
     }
@@ -743,6 +793,72 @@ object OfflineCommandProcessor {
         relevantTabNumber = 9,
         actions = listOf(JarvisPlannedAction(PlannedActionType.NATIVE_IN_APP_CONTROL, target = "menu")),
         updatedContext = context.copy(lastTopic = "in_app_menu", pendingClarification = null),
+      )
+    }
+
+    // Multi-step messaging compose navigation ("একজনকে মেসেজ লেখার জায়গায় যাও", "go to message box")
+    val goToMessageCompose =
+      "মেসেজ লেখার জায়গা" in norm ||
+        "মেসেজ লেখার জায়গা" in norm ||
+        "মেসেজ লেখার ঘর" in norm ||
+        "বার্তা লেখার জায়গা" in norm ||
+        "বার্তা লেখার জায়গা" in norm ||
+        "মেসেজ বক্সে যাও" in norm ||
+        "চ্যাট বক্সে যাও" in norm ||
+        "go to message box" in norm ||
+        "open message box" in norm ||
+        "open chat input" in norm ||
+        "go to compose" in norm
+    if (goToMessageCompose) {
+      val activeAppName = context.lastApp.ifBlank { foregroundPackage.substringAfterLast('.').ifBlank { "active app" } }
+      return OfflineDecision(
+        handledLocally = true,
+        reply =
+          if (preferBengali) "জি স্যার, $activeAppName-এ মেসেজ লেখার ঘরে ফোকাস করার চেষ্টা করছি।"
+          else "Focusing the message input field in $activeAppName, Sir.",
+        relevantTabNumber = if (context.lastApp.equals("telegram", ignoreCase = true)) 8 else 9,
+        actions = listOf(JarvisPlannedAction(PlannedActionType.NATIVE_IN_APP_CONTROL, target = "message_field")),
+        updatedContext = context.copy(lastTopic = "compose_message", pendingClarification = null),
+      )
+    }
+
+    // Multi-step follow-up direct text typing ("এই কথাটা লেখো ...", "এটা লেখো ...", "টাইপ করো ...", "type ...")
+    val directTypeBnRegex =
+      Regex("""^(?:এই\s+কথাটা|এই\s+লেখাটা|এটা|এইটা)?\s*(?:লেখো|লিখো|টাইপ\s+করো|লিখে\s+দাও)\s*[:\-–—]?\s*(.+)$""")
+    val directTypeEnRegex =
+      Regex("""(?i)^(?:type|enter\s+text|input\s+text)\s*[:\-–—]?\s*(.+)$""")
+    val directTypeText =
+      if (hasThirdPartyAppContext || context.lastTopic == "compose_message" || norm.startsWith("এই কথাটা লেখো") || norm.startsWith("এই কথাটা লিখো") || norm.startsWith("টাইপ করো")) {
+        directTypeBnRegex.find(stripped)?.groupValues?.getOrNull(1)?.trim()
+          ?: directTypeEnRegex.find(stripped)?.groupValues?.getOrNull(1)?.trim()
+      } else null
+    if (!directTypeText.isNullOrBlank() && "কমেন্ট" !in norm && "ইমেইল" !in norm && "চিঠি" !in norm && "গল্প" !in norm) {
+      return OfflineDecision(
+        handledLocally = true,
+        reply =
+          if (preferBengali) "জি স্যার, সক্রিয় ইনপুট ঘরে \"$directTypeText\" লিখছি। পাঠানোর আগে আপনার নিশ্চিতকরণ নেবো।"
+          else "Typing \"$directTypeText\" into the active field, Sir. I will not send it without your confirmation.",
+        relevantTabNumber = if (context.lastApp.equals("telegram", ignoreCase = true)) 8 else 9,
+        actions = listOf(JarvisPlannedAction(PlannedActionType.NATIVE_INPUT_TEXT, queryOrCode = directTypeText)),
+        updatedContext = context.copy(pendingClarification = null),
+      )
+    }
+
+    // Tab selection inside current app ("switch to Shorts tab", "select Subscriptions tab", "Library ট্যাব খোলো")
+    val tabEnRegex = Regex("""(?i)^(?:switch\s+to|select|open)\s+(?:the\s+)?(.+?)\s+tab$""")
+    val tabBnRegex = Regex("""^(.+?)\s+ট্যাব(?:এ|টি|টা)?\s*(?:খোলো|চালু করো|যাও|সিলেক্ট করো|ক্লিক করো)$""")
+    val tabTarget =
+      tabEnRegex.find(stripped)?.groupValues?.getOrNull(1)?.trim()
+        ?: tabBnRegex.find(stripped)?.groupValues?.getOrNull(1)?.trim()
+    if (!tabTarget.isNullOrBlank() && tabTarget.length <= 32) {
+      return OfflineDecision(
+        handledLocally = true,
+        reply =
+          if (preferBengali) "জি স্যার, \"$tabTarget\" ট্যাবটি নির্বাচন করছি।"
+          else "Selecting the \"$tabTarget\" tab, Sir.",
+        relevantTabNumber = 9,
+        actions = listOf(JarvisPlannedAction(PlannedActionType.NATIVE_CLICK_UI, target = tabTarget)),
+        updatedContext = context.copy(lastTopic = "tab_select", pendingClarification = null),
       )
     }
 
@@ -938,15 +1054,17 @@ object OfflineCommandProcessor {
 
     if (matchedApp?.target == "youtube") {
       val ytQuery = extractYouTubeQuery(stripped, matchedApp.aliases)
-      if (ytQuery.isNotBlank() && (hasSearchVerb || "তে " in norm || "এ " in norm)) {
+      val hasHyphenLocative = Regex("""(?i)(?:youtube|ইউটিউব|ইয়ুটিউব|ইয়ুটিউব)\s*-\s*(?:এ|তে)""").containsMatchIn(norm)
+      if (ytQuery.isNotBlank() && (hasSearchVerb || hasHyphenLocative || "শোনাও" in norm || "তে " in norm || "এ " in norm)) {
         return OfflineDecision(
           handledLocally = true,
-          reply = "জি স্যার, ইউটিউবে \"$ytQuery\" সার্চ করছি।",
+          reply = "জি স্যার, ইউটিউব অ্যাপ খুলে \"$ytQuery\" সার্চ ও যাচাই করার চেষ্টা করছি।",
           relevantTabNumber = 7,
           actions = listOf(JarvisPlannedAction(PlannedActionType.NATIVE_YOUTUBE_SEARCH, queryOrCode = ytQuery)),
           updatedContext =
             context.copy(
               lastApp = "youtube",
+              lastLaunchedPackage = "com.google.android.youtube",
               lastTopic = "youtube",
               lastYouTubeQuery = ytQuery,
               pendingClarification = null,
@@ -1060,6 +1178,36 @@ object OfflineCommandProcessor {
       return false
     }
 
+    // Preserve explicit YouTube or follow-up search/play commands (e.g., "ইউটিউবে সূরা ইয়াসিন শোনাও", "ওখানে কুরআন তিলাওয়াত সার্চ করো")
+    val isComposeBoxNavigation =
+      "মেসেজ লেখার জায়গা" in norm ||
+        "মেসেজ লেখার জায়গা" in norm ||
+        "মেসেজ লেখার ঘর" in norm ||
+        "বার্তা লেখার জায়গা" in norm ||
+        "বার্তা লেখার জায়গা" in norm ||
+        "মেসেজ বক্সে" in norm ||
+        "চ্যাট বক্সে" in norm ||
+        "go to message box" in norm ||
+        "open message box" in norm ||
+        "open chat input" in norm ||
+        "go to compose" in norm
+    if (isComposeBoxNavigation) {
+      return false
+    }
+    val mentionsYouTube = "ইউটিউব" in norm || "youtube" in norm
+    val isExplicitSearchOrPlay =
+      "সার্চ" in norm ||
+        containsAsciiWord(norm, "search") ||
+        "খোঁজো" in norm ||
+        "খুঁজে দাও" in norm ||
+        "খুজো" in norm ||
+        "খুঁজুন" in norm
+    if (isExplicitSearchOrPlay ||
+      (mentionsYouTube && (openActionHints.any { matchesHint(norm, it) } || searchActionHints.any { matchesHint(norm, it) } || "শোনাও" in norm))
+    ) {
+      return false
+    }
+
     val creativeOrCodingMarkers =
       listOf(
         "ব্যবসার পরিকল্পনা",
@@ -1076,18 +1224,47 @@ object OfflineCommandProcessor {
         "রচনা",
         "গল্প লেখ",
         "গল্প বলো",
+        "গল্প শোনাও",
+        "শিক্ষণীয় গল্প",
+        "শিক্ষনীয় গল্প",
+        "একটি গল্প",
+        "একটা গল্প",
+        "ইসলামিক গল্প",
+        "নবীদের গল্প",
+        "সূরা",
+        "সুরা",
+        "কুরআন",
+        "কোরআন",
+        "হাদিস",
+        "দোয়া",
+        "দোয়া",
         "কবিতা",
         "সারাংশ",
         "ভুল খুঁজে",
         "ডিবাগ",
         "কোড লিখে",
         "কোড বুঝিয়ে",
+        "কোড বুঝিয়ে",
         "ব্যাখ্যা করো",
+        "ব্যাখ্যা দাও",
+        "ব্যাখ্যা",
+        "বুঝিয়ে বলো",
+        "বুঝিয়ে বলো",
+        "বুঝিয়ে দাও",
+        "বুঝিয়ে দাও",
+        "বিষয় বুঝিয়ে",
+        "বিষয় বুঝিয়ে",
         "সহজ করে বোঝাও",
         "উদাহরণ দাও",
         "পার্থক্য কী",
         "সম্পর্কে বলো",
+        "সম্পর্কে বিস্তারিত",
+        "বিস্তারিত বলো",
+        "বিস্তারিত জানাও",
         "সম্পর্কে জানাও",
+        "ইতিহাস",
+        "বিজ্ঞান",
+        "বিজ্ঞানের",
         "বিশ্লেষণ",
         "আবহাওয়া",
         "আবহাওয়া",
@@ -1104,11 +1281,23 @@ object OfflineCommandProcessor {
         "draft a message",
         "compose a message",
         "write a ",
+        "tell me a story",
+        "tell me about",
+        "story about",
+        "moral story",
+        "history of",
+        "in bengali",
+        "in bangla",
+        "in english",
+        "surah",
+        "quran",
+        "hadith",
         "debug",
         "explain",
         "summarize",
         "compare ",
         "quantum",
+        "artificial intelligence",
         "what is ",
         "who is ",
         "why is ",
@@ -1119,7 +1308,7 @@ object OfflineCommandProcessor {
       return true
     }
 
-    // Questions like "টেলিগ্রাম কী?", "পাইথন কী?" (unless explicit screen/device status command)
+    // Questions like "টেলিগ্রাম কী?", "পাইথন কী?", "বাংলাদেশের ইতিহাস কী?" (unless explicit screen/device status command)
     val hasDirectActionVerb =
       openActionHints.any { matchesHint(norm, it) } ||
         "পাঠাও" in norm ||
@@ -1220,6 +1409,10 @@ object OfflineCommandProcessor {
     val phrasesToStrip =
       openActionHints +
         listOf(
+          "আমার ফোনের",
+          "এই ফোনের",
+          "ফোনের",
+          "আমার",
           "অ্যাপটি",
           "অ্যাপটা",
           "অ্যাপস",
@@ -1227,6 +1420,9 @@ object OfflineCommandProcessor {
           "দয়া করে",
           "দয়া করে",
           "একটু",
+          "my phone's",
+          "my phone",
+          "my",
           "please",
           "the",
           "app",
@@ -1265,6 +1461,10 @@ object OfflineCommandProcessor {
 
   private fun extractYouTubeQuery(rawText: String, appAliasesToRemove: List<String>): String {
     var q = rawText
+    // Strip hyphenated Bengali locatives directly attached to YouTube aliases first (e.g., "YouTube-এ")
+    for (alias in appAliasesToRemove) {
+      q = q.replace(Regex("""${Regex.escape(alias)}\s*-\s*(?:এ|তে|এর)""", RegexOption.IGNORE_CASE), " ")
+    }
     val removals =
       appAliasesToRemove +
         listOf(
@@ -1273,6 +1473,8 @@ object OfflineCommandProcessor {
           "এটাতে",
           "এখন",
           "ইউটিউবে",
+          "ইয়ুটিউবে",
+          "ইয়ুটিউবে",
           "সার্চ করো",
           "সার্চ",
           "খোঁজো",
@@ -1298,9 +1500,14 @@ object OfflineCommandProcessor {
           "দিয়ে",
         )
     for (token in removals) {
-      q = q.replace(Regex(Regex.escape(token), RegexOption.IGNORE_CASE), " ")
+      q =
+        if (token.all { it.code < 128 }) {
+          q.replace(Regex("""(?:^|[^a-z0-9])${Regex.escape(token)}(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE), " ")
+        } else {
+          q.replace(Regex(Regex.escape(token), RegexOption.IGNORE_CASE), " ")
+        }
     }
-    return q.replace(Regex("\\s+"), " ").trim()
+    return q.replace(Regex("""^\s*[-–—:এতে]+\s+"""), "").replace(Regex("\\s+"), " ").trim()
   }
 
   private fun translateChargeSourceBn(source: String): String =

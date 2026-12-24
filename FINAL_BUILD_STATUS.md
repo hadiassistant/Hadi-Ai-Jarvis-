@@ -1,35 +1,42 @@
 # JARVIS Private Personal Edition — Final Build Status
 
+- **Audit Date:** 2026-12-24
 - **Application ID:** `com.aistudio.auravoice.mzkqrx`
 - **Namespace:** `com.example`
-- **Version:** `versionCode = 2`, `versionName = "1.1"`
-- **Starting Archive Disclosure:** Continued directly inside the live workspace source tree. All existing assets, configurations, and features were preserved.
-- **Firebase Config (`app/google-services.json`):** **VERIFIED PRESENT & VALID** (`project_id = "gen-lang-client-0958108117"`, `package_name = "com.aistudio.auravoice.mzkqrx"`, SHA-1 `4caaa6fb1090a3774aee466cc5b661331059db86` matches `debug.keystore`). Both `processDebugGoogleServices` and `processReleaseGoogleServices` generated real Firebase XML strings (`google_app_id`, `project_id`, `google_api_key`, `gcm_defaultSenderId`, `google_storage_bucket`, `firebase_database_url`, `default_web_client_id`).
-- **App Check & `recaptcha_site_key`:** **VERIFIED** — `debugImplementation(libs.firebase.appcheck.debug)` is present ONLY in `debugRuntimeClasspath` (absent from `releaseRuntimeClasspath`). `recaptcha_site_key` is already defined in `app/src/main/res/values/firebase_applet_config.xml`. Zero hardcoded debug tokens.
-- **Debug Signing:** `app/src/debug/debug.keystore` is NOT referenced anywhere. `app/build.gradle.kts` `signingConfigs` (`debugConfig` -> `${rootDir}/debug.keystore`, `release` -> `KEYSTORE_PATH` / `my-upload-key.jks`) were preserved untouched per AI Studio requirements. `.github/workflows/android-build.yml` was fixed to auto-generate `${rootDir}/debug.keystore` if absent so CI debug builds never fail on a missing keystore.
-- **Clean Debug Compilation (`:app:compileDebugKotlin`):** **PASS**
-- **Release Kotlin Compilation (`:app:compileReleaseKotlin`):** **PASS** (`firebase-appcheck-debug` verified **absent** from `releaseRuntimeClasspath`; only `firebase-appcheck-recaptcha:20.0.0` / `firebase-appcheck:20.0.0` / `firebase-appcheck-interop:18.0.0` included in release)
-- **Android Lint (`:app:lintDebug`):** **PASS** (`0` errors, `74` warnings, `4` hints)
-- **Pure JVM Unit Tests (`ExampleUnitTest`):** **PASS** (`40/40`, `0.257 s`, `0` failed, `0` skipped, `0` errors)
-- **Robolectric Tests (`ExampleRobolectricTest`):** **PASS** (`5/5`, `14.004 s`, `0` failed, `0` skipped, `0` errors)
-- **Total Automated Tests:** **45 / 45 PASS**
-- **Clean Reproducible Debug APK (`:app:clean :app:assembleDebug` × 2):** **PASS (BIT-FOR-BIT IDENTICAL)**
-  - Path: `app/build/outputs/apk/debug/app-debug.apk` (also bundled in final delivery ZIP at `apk/app-debug.apk`)
-  - Size: `24,785,476` bytes (~23.6 MB) — identical on both clean builds
-  - SHA-256: `3c5438bf7a20586add359b99c1e4844bb1efa4b27dcfa90b9069ff4aaeedeefd` — identical on both clean builds
-  - Verified via `aapt2 dump badging` & `apksigner verify --print-certs`: package `com.aistudio.auravoice.mzkqrx`, `versionCode='2'`, `versionName='1.1'`, `minSdkVersion='24'`, `targetSdkVersion='36'`, V2 signature SHA-1 `4caaa6fb1090a3774aee466cc5b661331059db86`.
-- **Signed Release APK (`:app:assembleRelease`):** **NOT BUILT (Blocked by Missing Keystore)** — `my-upload-key.jks`, `STORE_PASSWORD`, and `KEY_PASSWORD` are not present in this environment. `signingConfigs` in `app/build.gradle.kts` were left untouched.
-- **Key Fixes Applied (cumulative):**
-  1. Split Firebase App Check provider into `src/debug/` and `src/release/` + changed Gradle dependency to `debugImplementation(libs.firebase.appcheck.debug)`.
-  2. Hardened `JarvisStateStore.kt`: removed silent plaintext fallback when Keystore fails, added GCM IV/ciphertext bounds validation, added corrupt-file backup recovery (`jarvis_persisted_state.corrupt.bak`), added `inspectEncryptionStatus(context)` for honest diagnostics, and excluded `MISSING_FILE`/`INVALID_SAMPLE` from `hasSample`.
-  3. Fixed `JarvisForegroundService.kt` privacy defaults (`WAKE_WORD` / `continuousCommandMode = false`), kept `_liveMicActive = false` until `SpeechRecognizer.onReadyForSpeech` fires, and added `isNetworkConnectivityError()` handling so temporary internet loss resumes local offline VAD.
-  4. Fixed `AudioRecord.read < 0` infinite loops in `LocalAudioWakeEngine.kt` and `VoiceSampleRecorder.kt` (plus `cancelRecording()` called from `onCleared()`).
-  5. Fixed `MediaPlayer` `stop()` race condition + temp cache file deletion + strict `java.net.URL` HTTPS URL validation in `ElevenLabsProxyVoiceProvider.kt`.
-  6. Added explicit rejection error feedback for invalid/placeholder Voice IDs in `VoiceSystemCoordinator.kt`.
-  7. Fixed `NativeAndroidController.controlVolume()` to return `succeeded = false` on unknown commands.
-  8. Fixed `JarvisAccessibilityService.kt` identity comparison (`===`), sensitive package protection, and `isPassword` guards.
-  9. Fixed `voice-proxy/server.js` default mode (`local_open_source`) and upstream HTTP `404` pass-through on `/tts/stream`, and cleaned `lang_code` branching in `voice-proxy/local_tts_bridge_example.py`.
-  10. Added `InstalledAppRegistry` (dynamic `<queries>` launcher discovery with `\p{M}` Unicode-safe Bengali/English matching, ambiguity detection, no `QUERY_ALL_PACKAGES`), 6-state honest `MicrophoneUiState`, and One-Tap Permanent Microphone ON/OFF (`setPermanentMicrophoneEnabled`).
-  11. **Pre-Build Repair Pass Fixes:** Rethrew `CancellationException` in `JarvisAiBrain.summarizeSearchResults()` so coroutine cancellation is never swallowed; updated `.github/workflows/android-build.yml` to auto-generate `${rootDir}/debug.keystore` when missing and run the full 45-test `:app:testDebugUnitTest` suite.
-- **Golden/Orange 3D Core & 10 Holographic Tabs:** Preserved untouched (`ShowroomOverviewScreen.kt`).
-- **Authorized Voice Enrollment:** PENDING real HTTPS proxy + enrolled Voice IDs (Male `101.mp3` is `SAMPLE_ONLY_NO_MODEL`; Female is `Not configured`; zero fallback voices).
+- **Version:** `versionCode = 2`, `versionName = "1.1"` (`minSdk = 24`, `targetSdk = 36`, `compileSdk = 36.1`)
+- **Starting State:** Continued directly inside the live workspace source tree across all three implementation stages. All existing assets, Golden/Orange 3D holographic Core, 10 rotating tabs, animations, Voice Manager (`101.mp3`), security rules, and `signingConfigs` were preserved intact.
+
+## 1. Automated Build, Test & Lint Results
+- **Command:** `./gradlew :app:clean` followed by `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:compileReleaseKotlin --stacktrace --console=plain`
+- **Result:** **BUILD SUCCESSFUL**
+- **Pure JVM Unit Tests (`ExampleUnitTest`):** **51 / 51 PASS** (`0` failed, `0` errors, `0` skipped, `0.492s`)
+- **Robolectric Tests (`ExampleRobolectricTest`):** **13 / 13 PASS** (`0` failed, `0` errors, `0` skipped, `17.85s`)
+- **Total Automated Tests:** **64 / 64 PASS**
+- **Android Lint (`:app:lintDebug`):** **PASS — 0 errors, 79 warnings, 4 hints**
+- **Release Kotlin Compilation (`:app:compileReleaseKotlin`):** **PASS**
+
+## 2. Clean Debug APK & Source ZIP Artifacts
+- **Debug APK:** `app/build/outputs/apk/debug/app-debug.apk`
+- **Size:** `24,867,420` bytes (~23.7 MB)
+- **SHA-256:** `fd4c5fe093c908f82a44f61651babe39810f0ea57933f28f30e85680ac5040f2` (also saved in `app/build/outputs/apk/debug/app-debug.apk.sha256`)
+- **Source ZIP:** `JARVIS_PRIVATE_PERSONAL_EDITION_FINAL_SOURCE.zip` (`133` entries, `12,201,191` bytes, `testzip() = None`, zero leaked secrets/keystores)
+- **Source ZIP SHA-256:** `162f193409d7ffdf6cd41cca8111f18a8027d0258322d6fc04d1b3d4bb3d8279`
+- **Package Metadata (`aapt2 dump badging`):** `package: name='com.aistudio.auravoice.mzkqrx' versionCode='2' versionName='1.1' minSdkVersion='24' targetSdkVersion='36' compileSdkVersion='36'`
+- **Signature (`apksigner verify --print-certs`):** V2 Signer `CN=Android Debug, O=Android, C=US`, SHA-1 `4caaa6fb1090a3774aee466cc5b661331059db86` (matches `app/google-services.json`), SHA-256 `bb70e4998b84300ddeb69c734afd5ab97eb2fc166ae71b81b1606e33194e3639`
+- **Embedded Secret & Asset Scan:** `APK_BAD_FILES: []` (zero `.jks`, `.keystore`, `.env`, private keys, or service-account files), `APK_SECRET_PATTERN_HITS: []`, `HAS_101_MP3: True`
+- **Note on Signed Release APK:** Not built in this container (`my-upload-key.jks`, `STORE_PASSWORD`, and `KEY_PASSWORD` are not configured here).
+
+## 3. Firebase, Gemini & App Check Configuration
+- `app/google-services.json` present and valid (`project_id = "gen-lang-client-0958108117"`, `package_name = "com.aistudio.auravoice.mzkqrx"`, SHA-1 matches debug signer).
+- `app/src/main/res/values/firebase_applet_config.xml` contains `recaptcha_site_key`.
+- App Check provider is strictly split across `src/debug/` (`DebugAppCheckProviderFactory`, zero hardcoded debug tokens) and `src/release/` (`RecaptchaAppCheckProviderFactory`).
+- Release runtime classpath (`:app:dependencies --configuration releaseRuntimeClasspath`) contains only `firebase-appcheck-recaptcha:20.0.0`, `firebase-appcheck:20.0.0`, and `firebase-appcheck-interop:18.0.0` (**zero** `firebase-appcheck-debug`).
+
+## 4. GitHub Actions CI Readiness
+- `.github/workflows/android-build.yml` runs `:app:testDebugUnitTest --stacktrace --info`, `:app:lintDebug --stacktrace`, `:app:assembleDebug --stacktrace`, and generates `app-debug.apk.sha256`.
+- Full unit/Robolectric reports + `build-logs/test-debug-unit-test.log` and Android lint reports + `build-logs/lint-debug.log` are uploaded with `if: always()` even when tests or lint fail.
+- No automatic GitHub push was performed; the workspace is ready for manual GitHub synchronization.
+
+## 5. Honest Verification Boundaries
+- **Physical Android Phone Testing:** **NOT PERFORMED** (no physical device, emulator, or ADB is available in this cloud build container).
+- **Live Cloud / On-Device Requirements:** Real-device testing is still required for `SpeechRecognizer`/`AudioRecord`, screen-off foreground listening, speaker playback of Gemini 3.1 Flash TTS (`Aoede`), live Accessibility UI traversal & keyboard input across YouTube/Telegram/other apps, Quick Settings global action, and App Check token allow-listing for sideloaded debug builds.

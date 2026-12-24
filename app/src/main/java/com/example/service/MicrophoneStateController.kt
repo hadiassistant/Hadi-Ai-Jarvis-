@@ -19,6 +19,8 @@ object MicrophoneStateController {
     val userPreferenceOn: Boolean = false,
     val serviceRunning: Boolean = false,
     val hasInternet: Boolean = true,
+    val batteryPercent: Int = 100,
+    val lowBatteryPaused: Boolean = false,
     val hasPermission: Boolean = true,
     val hardwareCapturing: Boolean = false,
     val isSpeaking: Boolean = false,
@@ -26,6 +28,7 @@ object MicrophoneStateController {
     val externalMicInUse: Boolean = false,
     val listeningState: BackgroundListeningState = BackgroundListeningState.STOPPED,
     val uiState: MicrophoneUiState = MicrophoneUiState.MICROPHONE_OFF,
+    val userVisibleMicOn: Boolean = false,
     val reason: String? = null,
   )
 
@@ -33,6 +36,7 @@ object MicrophoneStateController {
     NONE,
     START_CAPTURE,
     STOP_CAPTURE_NO_INTERNET,
+    STOP_CAPTURE_LOW_BATTERY,
     STOP_SERVICE_USER_OFF,
     PAUSE_FOR_ECHO_GUARD,
     PAUSE_FOR_IN_APP_MIC,
@@ -47,6 +51,7 @@ object MicrophoneStateController {
     data object ManualOff : MicControlEvent
     data object NetworkLost : MicControlEvent
     data object NetworkRestored : MicControlEvent
+    data class BatteryLevelChanged(val percent: Int) : MicControlEvent
     data class HardwareCaptureChanged(val active: Boolean) : MicControlEvent
     data class AssistantSpeakingChanged(val speaking: Boolean) : MicControlEvent
     data class ExternalMicChanged(val inUse: Boolean) : MicControlEvent
@@ -54,6 +59,16 @@ object MicrophoneStateController {
     data class HardwareError(val message: String) : MicControlEvent
     data object PermissionRevoked : MicControlEvent
   }
+
+  fun isBatteryCriticallyLow(percent: Int): Boolean = percent in 0..LOW_BATTERY_THRESHOLD_PERCENT
+
+  fun deriveUserVisibleMicOn(
+    userPreferenceOn: Boolean,
+    serviceRunning: Boolean,
+    hasInternet: Boolean,
+    lowBatteryPaused: Boolean,
+    hasPermission: Boolean,
+  ): Boolean = userPreferenceOn && serviceRunning && hasInternet && !lowBatteryPaused && hasPermission
 
   fun deriveUiState(
     serviceRunning: Boolean,
@@ -67,6 +82,7 @@ object MicrophoneStateController {
       listeningState == BackgroundListeningState.PAUSED_ECHO_GUARD && serviceRunning -> MicrophoneUiState.SPEAKING
       !serviceRunning && !liveMicActive -> MicrophoneUiState.MICROPHONE_OFF
       listeningState == BackgroundListeningState.PAUSED_NO_INTERNET -> MicrophoneUiState.MICROPHONE_OFF
+      listeningState == BackgroundListeningState.PAUSED_LOW_BATTERY -> MicrophoneUiState.MICROPHONE_OFF
       listeningState == BackgroundListeningState.PERMISSION_REQUIRED -> MicrophoneUiState.MICROPHONE_OFF
       isProcessing -> MicrophoneUiState.PROCESSING
       listeningState == BackgroundListeningState.RECONNECTING ||
@@ -100,6 +116,20 @@ object MicrophoneStateController {
               reason = "Microphone permission required.",
             )
           return next.withDerivedUi() to MicSideEffect.REPORT_PERMISSION_REQUIRED
+        }
+        if (current.lowBatteryPaused || isBatteryCriticallyLow(current.batteryPercent)) {
+          val next =
+            current.copy(
+              userPreferenceOn = true,
+              serviceRunning = true,
+              hasPermission = true,
+              hasInternet = event.hasInternet,
+              lowBatteryPaused = true,
+              hardwareCapturing = false,
+              listeningState = BackgroundListeningState.PAUSED_LOW_BATTERY,
+              reason = LOW_BATTERY_REASON,
+            )
+          return next.withDerivedUi() to MicSideEffect.STOP_CAPTURE_LOW_BATTERY
         }
         if (!event.hasInternet) {
           val next =
@@ -138,6 +168,7 @@ object MicrophoneStateController {
           current.copy(
             userPreferenceOn = false,
             serviceRunning = false,
+            lowBatteryPaused = false,
             hardwareCapturing = false,
             isProcessing = false,
             listeningState = BackgroundListeningState.STOPPED,
@@ -147,6 +178,9 @@ object MicrophoneStateController {
       }
 
       MicControlEvent.NetworkLost -> {
+        if (current.lowBatteryPaused) {
+          return current.copy(hasInternet = false).withDerivedUi() to MicSideEffect.NONE
+        }
         if (!current.hasInternet && !current.hardwareCapturing &&
           current.listeningState == BackgroundListeningState.PAUSED_NO_INTERNET
         ) {
@@ -170,6 +204,17 @@ object MicrophoneStateController {
         // Never turn ON if user manually switched OFF!
         if (!current.userPreferenceOn) {
           val next = current.copy(hasInternet = true)
+          return next.withDerivedUi() to MicSideEffect.NONE
+        }
+        if (current.lowBatteryPaused || isBatteryCriticallyLow(current.batteryPercent)) {
+          val next =
+            current.copy(
+              hasInternet = true,
+              lowBatteryPaused = true,
+              hardwareCapturing = false,
+              listeningState = BackgroundListeningState.PAUSED_LOW_BATTERY,
+              reason = LOW_BATTERY_REASON,
+            )
           return next.withDerivedUi() to MicSideEffect.NONE
         }
         if (!current.hasPermission) {
@@ -199,15 +244,82 @@ object MicrophoneStateController {
         next.withDerivedUi() to MicSideEffect.START_CAPTURE
       }
 
-      is MicControlEvent.HardwareCaptureChanged -> {
-        val nextState =
-          when {
-            !current.serviceRunning || !current.userPreferenceOn -> BackgroundListeningState.STOPPED
-            !current.hasInternet -> BackgroundListeningState.PAUSED_NO_INTERNET
-            event.active && !current.isSpeaking -> BackgroundListeningState.LISTENING_VAD
-            else -> current.listeningState
+      is MicControlEvent.BatteryLevelChanged -> {
+        val clamped = event.percent.coerceIn(0, 100)
+        if (!current.userPreferenceOn || !current.serviceRunning) {
+          return current.copy(batteryPercent = clamped, lowBatteryPaused = false).withDerivedUi() to MicSideEffect.NONE
+        }
+        if (isBatteryCriticallyLow(clamped)) {
+          if (current.lowBatteryPaused && !current.hardwareCapturing &&
+            current.listeningState == BackgroundListeningState.PAUSED_LOW_BATTERY
+          ) {
+            return current.copy(batteryPercent = clamped).withDerivedUi() to MicSideEffect.NONE
           }
-        val next = current.copy(hardwareCapturing = event.active && current.hasInternet, listeningState = nextState)
+          val next =
+            current.copy(
+              batteryPercent = clamped,
+              lowBatteryPaused = true,
+              hardwareCapturing = false,
+              listeningState = BackgroundListeningState.PAUSED_LOW_BATTERY,
+              reason = LOW_BATTERY_REASON,
+            )
+          return next.withDerivedUi() to MicSideEffect.STOP_CAPTURE_LOW_BATTERY
+        }
+        // Battery recovered above 5%
+        if (!current.lowBatteryPaused) {
+          return current.copy(batteryPercent = clamped).withDerivedUi() to MicSideEffect.NONE
+        }
+        if (!current.hasPermission) {
+          val next =
+            current.copy(
+              batteryPercent = clamped,
+              lowBatteryPaused = false,
+              hardwareCapturing = false,
+              listeningState = BackgroundListeningState.PERMISSION_REQUIRED,
+              reason = "Microphone permission required.",
+            )
+          return next.withDerivedUi() to MicSideEffect.REPORT_PERMISSION_REQUIRED
+        }
+        if (!current.hasInternet) {
+          val next =
+            current.copy(
+              batteryPercent = clamped,
+              lowBatteryPaused = false,
+              hardwareCapturing = false,
+              listeningState = BackgroundListeningState.PAUSED_NO_INTERNET,
+              reason = NO_INTERNET_REASON,
+            )
+          return next.withDerivedUi() to MicSideEffect.STOP_CAPTURE_NO_INTERNET
+        }
+        if (current.isSpeaking || current.externalMicInUse || current.hardwareCapturing) {
+          return current.copy(batteryPercent = clamped, lowBatteryPaused = false).withDerivedUi() to MicSideEffect.NONE
+        }
+        val next =
+          current.copy(
+            batteryPercent = clamped,
+            lowBatteryPaused = false,
+            serviceRunning = true,
+            listeningState = BackgroundListeningState.STARTING,
+            reason = "Battery above 5% ($clamped%) — resuming listening.",
+          )
+        next.withDerivedUi() to MicSideEffect.START_CAPTURE
+      }
+
+      is MicControlEvent.HardwareCaptureChanged -> {
+        // Ignore stale hardware-active callbacks while paused offline, low battery, or stopped.
+        if (!current.serviceRunning || !current.userPreferenceOn || !current.hasInternet || current.lowBatteryPaused) {
+          val nextState =
+            when {
+              !current.serviceRunning || !current.userPreferenceOn -> BackgroundListeningState.STOPPED
+              current.lowBatteryPaused -> BackgroundListeningState.PAUSED_LOW_BATTERY
+              else -> BackgroundListeningState.PAUSED_NO_INTERNET
+            }
+          return current.copy(hardwareCapturing = false, listeningState = nextState).withDerivedUi() to MicSideEffect.NONE
+        }
+        val nextState =
+          if (event.active && !current.isSpeaking) BackgroundListeningState.LISTENING_VAD
+          else current.listeningState
+        val next = current.copy(hardwareCapturing = event.active, listeningState = nextState)
         next.withDerivedUi() to MicSideEffect.NONE
       }
 
@@ -224,7 +336,16 @@ object MicrophoneStateController {
             )
           next.withDerivedUi() to MicSideEffect.PAUSE_FOR_ECHO_GUARD
         } else {
-          if (!current.hasInternet) {
+          if (current.lowBatteryPaused) {
+            val next =
+              current.copy(
+                isSpeaking = false,
+                hardwareCapturing = false,
+                listeningState = BackgroundListeningState.PAUSED_LOW_BATTERY,
+                reason = LOW_BATTERY_REASON,
+              )
+            next.withDerivedUi() to MicSideEffect.STOP_CAPTURE_LOW_BATTERY
+          } else if (!current.hasInternet) {
             val next =
               current.copy(
                 isSpeaking = false,
@@ -258,6 +379,7 @@ object MicrophoneStateController {
           val next = current.copy(externalMicInUse = false)
           val effect =
             when {
+              current.lowBatteryPaused -> MicSideEffect.STOP_CAPTURE_LOW_BATTERY
               !current.hasInternet -> MicSideEffect.STOP_CAPTURE_NO_INTERNET
               current.isSpeaking -> MicSideEffect.NONE
               else -> MicSideEffect.SCHEDULE_VAD_RESUME_AFTER_SPEECH
@@ -270,6 +392,13 @@ object MicrophoneStateController {
         if (!current.userPreferenceOn || !current.serviceRunning) {
           return current to MicSideEffect.NONE
         }
+        if (current.lowBatteryPaused) {
+          return current.copy(
+            hardwareCapturing = false,
+            listeningState = BackgroundListeningState.PAUSED_LOW_BATTERY,
+            reason = LOW_BATTERY_REASON,
+          ).withDerivedUi() to MicSideEffect.STOP_CAPTURE_LOW_BATTERY
+        }
         if (!current.hasInternet) {
           return current.copy(
             hardwareCapturing = false,
@@ -277,13 +406,27 @@ object MicrophoneStateController {
             reason = NO_INTERNET_REASON,
           ).withDerivedUi() to MicSideEffect.STOP_CAPTURE_NO_INTERNET
         }
-        current.copy(hardwareCapturing = false).withDerivedUi() to
-          MicSideEffect.SCHEDULE_VAD_RESUME_AFTER_SILENCE
+        // Keep a healthy continuous capture session alive across silence with zero teardown/restart.
+        if (current.hardwareCapturing) {
+          return current.withDerivedUi() to MicSideEffect.NONE
+        }
+        // Only schedule a controlled VAD resume if a single-turn SpeechRecognizer handoff released the mic.
+        if (current.isSpeaking || current.externalMicInUse) {
+          return current.withDerivedUi() to MicSideEffect.NONE
+        }
+        current.withDerivedUi() to MicSideEffect.SCHEDULE_VAD_RESUME_AFTER_SILENCE
       }
 
       is MicControlEvent.HardwareError -> {
         if (!current.userPreferenceOn || !current.serviceRunning) {
           return current to MicSideEffect.NONE
+        }
+        if (current.lowBatteryPaused) {
+          return current.copy(
+            hardwareCapturing = false,
+            listeningState = BackgroundListeningState.PAUSED_LOW_BATTERY,
+            reason = LOW_BATTERY_REASON,
+          ).withDerivedUi() to MicSideEffect.STOP_CAPTURE_LOW_BATTERY
         }
         if (!current.hasInternet) {
           return current.copy(
@@ -321,8 +464,18 @@ object MicrophoneStateController {
           listeningState = listeningState,
           isProcessing = isProcessing,
           isSpeaking = isSpeaking,
-        )
+        ),
+      userVisibleMicOn =
+        deriveUserVisibleMicOn(
+          userPreferenceOn = userPreferenceOn,
+          serviceRunning = serviceRunning,
+          hasInternet = hasInternet,
+          lowBatteryPaused = lowBatteryPaused,
+          hasPermission = hasPermission,
+        ),
     )
 
+  const val LOW_BATTERY_THRESHOLD_PERCENT = 5
+  const val LOW_BATTERY_REASON = "OFF • Battery at 5% or lower — waiting to charge above 5%."
   const val NO_INTERNET_REASON = "OFF • No internet — waiting to reconnect."
 }

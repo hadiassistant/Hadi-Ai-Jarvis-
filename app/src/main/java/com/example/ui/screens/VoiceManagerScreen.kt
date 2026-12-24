@@ -92,6 +92,7 @@ interface VoiceManagerCallbacks {
   val onBack: () -> Unit
   val onDismissBanner: () -> Unit
   val onSaveAndVerifyProvider: (VoiceProviderKind, String, String) -> Unit
+  val onSelectGeminiVoice: (VoiceGender, String) -> Unit
   val onPickAudioFile: (VoiceGender) -> Unit
   val onRecordOrStopVoice: (VoiceGender) -> Unit
   val onTogglePreviewSample: (VoiceGender) -> Unit
@@ -311,6 +312,7 @@ fun VoiceManagerScreen(
             VoiceProviderKind.entries.forEach { kind ->
               val shortLabel =
                 when (kind) {
+                  VoiceProviderKind.GEMINI_AI_VOICE -> "Gemini AI Voice"
                   VoiceProviderKind.LOCAL_OPEN_SOURCE_PROXY -> "Local Free Proxy"
                   VoiceProviderKind.ELEVENLABS_PROXY -> "ElevenLabs Proxy"
                   VoiceProviderKind.GEMINI_LIVE_AUDIO_RESERVED -> "Reserved Future"
@@ -330,38 +332,77 @@ fun VoiceManagerScreen(
             color = if (selectedProvider.isFreeFirst) Color(0xFF86EFAC) else JarvisColors.GoldBright,
           )
 
-          OutlinedTextField(
-            value = proxyUrlDraft,
-            onValueChange = { proxyUrlDraft = it },
-            label = { Text("HTTPS Voice Proxy URL (https://...)", fontSize = 11.sp) },
-            placeholder = { Text("https://your-voice-proxy.example.com", fontSize = 11.sp) },
-            singleLine = true,
-            colors = vmFieldColors(),
-            modifier = Modifier.fillMaxWidth().testTag("vm_proxy_url_input"),
-          )
-
-          OutlinedTextField(
-            value = clientTokenDraft,
-            onValueChange = { clientTokenDraft = it },
-            label = { Text("Optional Proxy Client Bearer Token (Encrypted)", fontSize = 11.sp) },
-            singleLine = true,
-            visualTransformation =
-              if (showClientToken) VisualTransformation.None else PasswordVisualTransformation(),
-            trailingIcon = {
-              IconButton(
-                onClick = { showClientToken = !showClientToken },
-                modifier = Modifier.size(48.dp),
-              ) {
-                Icon(
-                  if (showClientToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                  contentDescription = if (showClientToken) "Hide token" else "Show token",
-                  tint = JarvisColors.TextSecondary,
+          if (selectedProvider == VoiceProviderKind.GEMINI_AI_VOICE) {
+            Text(
+              text = "Female AI Voice (স্বয়ংক্রিয় • কোনো আপলোড প্রয়োজন নেই):",
+              fontSize = 10.5.sp,
+              color = JarvisColors.TextSecondary,
+            )
+            Row(
+              modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              com.example.model.GEMINI_FEMALE_VOICE_OPTIONS.forEach { voiceName ->
+                VmPill(
+                  label = voiceName,
+                  selected = vs.geminiVoiceName == voiceName,
+                  testTag = "gemini_female_voice_$voiceName",
+                  onClick = { callbacks.onSelectGeminiVoice(VoiceGender.FEMALE, voiceName) },
                 )
               }
-            },
-            colors = vmFieldColors(),
-            modifier = Modifier.fillMaxWidth().testTag("vm_client_token_input"),
-          )
+            }
+            Text(
+              text = "Male AI Voice (ঐচ্ছিক, কাস্টম 101.mp3 স্লট অক্ষুণ্ণ):",
+              fontSize = 10.5.sp,
+              color = JarvisColors.TextSecondary,
+            )
+            Row(
+              modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              com.example.model.GEMINI_MALE_VOICE_OPTIONS.forEach { voiceName ->
+                VmPill(
+                  label = voiceName,
+                  selected = vs.geminiMaleVoiceName == voiceName,
+                  testTag = "gemini_male_voice_$voiceName",
+                  onClick = { callbacks.onSelectGeminiVoice(VoiceGender.MALE, voiceName) },
+                )
+              }
+            }
+          } else {
+            OutlinedTextField(
+              value = proxyUrlDraft,
+              onValueChange = { proxyUrlDraft = it },
+              label = { Text("HTTPS Voice Proxy URL (https://...)", fontSize = 11.sp) },
+              placeholder = { Text("https://your-voice-proxy.example.com", fontSize = 11.sp) },
+              singleLine = true,
+              colors = vmFieldColors(),
+              modifier = Modifier.fillMaxWidth().testTag("vm_proxy_url_input"),
+            )
+
+            OutlinedTextField(
+              value = clientTokenDraft,
+              onValueChange = { clientTokenDraft = it },
+              label = { Text("Optional Proxy Client Bearer Token (Encrypted)", fontSize = 11.sp) },
+              singleLine = true,
+              visualTransformation =
+                if (showClientToken) VisualTransformation.None else PasswordVisualTransformation(),
+              trailingIcon = {
+                IconButton(
+                  onClick = { showClientToken = !showClientToken },
+                  modifier = Modifier.size(48.dp),
+                ) {
+                  Icon(
+                    if (showClientToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                    contentDescription = if (showClientToken) "Hide token" else "Show token",
+                    tint = JarvisColors.TextSecondary,
+                  )
+                }
+              },
+              colors = vmFieldColors(),
+              modifier = Modifier.fillMaxWidth().testTag("vm_client_token_input"),
+            )
+          }
 
           Surface(
             shape = RoundedCornerShape(12.dp),
@@ -385,13 +426,14 @@ fun VoiceManagerScreen(
             ) {
               Icon(
                 Icons.Rounded.VerifiedUser,
-                contentDescription = "Save and Verify Proxy",
+                contentDescription = "Save and Verify Voice Provider",
                 tint = JarvisColors.ObsidianBg,
                 modifier = Modifier.size(18.dp),
               )
               Spacer(modifier = Modifier.width(6.dp))
               Text(
-                "Save & Verify Proxy",
+                if (selectedProvider == VoiceProviderKind.GEMINI_AI_VOICE) "Activate & Verify Gemini AI Voice"
+                else "Save & Verify Proxy",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 color = JarvisColors.ObsidianBg,
@@ -410,7 +452,11 @@ fun VoiceManagerScreen(
 
           Text(
             text =
-              "স্বচ্ছ নোট: Google AI Studio সরাসরি কাস্টম নিউরাল ভয়েস ক্লোন হোস্ট করে না। বিনামূল্যে ব্যবহারের জন্য নিজের কম্পিউটারে/সার্ভারে F5-TTS, XTTS-v2 বা Chatterbox চালিয়ে HTTPS টানেল (Local Free Proxy) দিন অথবা ঐচ্ছিক ElevenLabs Proxy ব্যবহার করুন। কোনো API key এই APK-তে সংরক্ষিত থাকে না।",
+              if (selectedProvider == VoiceProviderKind.GEMINI_AI_VOICE) {
+                "স্বচ্ছ নোট: Firebase AI Logic (gemini-3.1-flash-tts-preview) দিয়ে জেনেরিক নারী AI ভয়েস স্বয়ংক্রিয়ভাবে সক্রিয়। কোনো API key বা স্যাম্পল আপলোড লাগে না—বিদ্যমান Firebase App Check ব্যবহৃত হয়। বাংলা ও ইংরেজিতে একই কণ্ঠ বজায় থাকে; Android Default/System TTS কখনো ব্যবহার হয় না।"
+              } else {
+                "স্বচ্ছ নোট: কাস্টম নিউরাল ভয়েস ক্লোনের জন্য নিজের কম্পিউটারে/সার্ভারে F5-TTS, XTTS-v2 বা Chatterbox চালিয়ে HTTPS টানেল (Local Free Proxy) দিন অথবা ঐচ্ছিক ElevenLabs Proxy ব্যবহার করুন। কোনো API key এই APK-তে সংরক্ষিত থাকে না।"
+              },
             fontSize = 10.5.sp,
             color = JarvisColors.TextSecondary,
             lineHeight = 14.5.sp,

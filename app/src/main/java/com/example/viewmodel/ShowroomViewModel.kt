@@ -165,6 +165,37 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
   val vmBusy: StateFlow<Boolean> = _vmBusy.asStateFlow()
 
   init {
+    // Wire JarvisSpeechEngine speech methods directly to the real AI Voice pipeline
+    // (Gemini 3.1 Flash TTS via Firebase AI Logic or configured HTTPS voice proxy).
+    // Android Default / System TTS remains strictly disabled.
+    speechEngine.setNeuralSpeechHandler(
+      isReady = true,
+      onStop = { voiceCoordinator.interruptAssistant() },
+    ) { text, gender, _, speed, volume, queueAdd, onStatus ->
+      val cur = _uiState.value
+      if (!cur.ttsEnabled || !cur.voiceSystem.isActiveVoiceUsable(gender)) {
+        onStatus("AI ভয়েস এই মুহূর্তে প্রস্তুত নয়। কোনো Default Android ভয়েস ব্যবহার করা হয়নি।")
+        false
+      } else {
+        viewModelScope.launch {
+          val (_, outcome) =
+            voiceCoordinator.speakWithLockedIdentity(
+              rawReply = text,
+              userText = "",
+              gender = gender,
+              speedMultiplier = speed,
+              volume = volume,
+              queueAdd = queueAdd,
+            )
+          when (outcome) {
+            is com.example.voice.SynthesisOutcome.Started -> onStatus(outcome.detail)
+            is com.example.voice.SynthesisOutcome.Failed -> onStatus(outcome.errorMessage)
+          }
+        }
+        true
+      }
+    }
+
     refreshAllPermissionsAndSms()
 
     // Seed initial owner Male Voice reference (101.mp3) into private app storage on first launch
@@ -244,6 +275,11 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
       }
     }
     viewModelScope.launch {
+      JarvisForegroundService.userVisibleMicOn.collect { visibleOn ->
+        _uiState.update { s -> s.copy(userVisibleMicOn = visibleOn) }
+      }
+    }
+    viewModelScope.launch {
       JarvisForegroundService.micUiState.collect { uiState6 ->
         _uiState.update { s ->
           s.copy(
@@ -267,6 +303,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
             micUiState = MicrophoneUiState.MICROPHONE_OFF,
             micListeningActive = false,
             isMicHardwareLive = false,
+            userVisibleMicOn = false,
             profileSettings =
               s.profileSettings.copy(
                 backgroundServiceEnabled = false,
@@ -534,6 +571,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
             micStatusMessage = "মাইক্রোফোন অনুমতি ছাড়া স্থায়ী মাইক্রোফোন ও ব্যাকগ্রাউন্ড লিসেনিং চালু করা যাবে না।",
             micUiState = MicrophoneUiState.MICROPHONE_OFF,
             micListeningActive = false,
+            userVisibleMicOn = false,
             profileSettings =
               it.profileSettings.copy(
                 backgroundServiceEnabled = false,
@@ -566,6 +604,8 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     }
     val syncedUiState =
       if (actuallyEnabled) JarvisForegroundService.micUiState.value else MicrophoneUiState.MICROPHONE_OFF
+    val syncedVisibleOn =
+      if (actuallyEnabled) JarvisForegroundService.userVisibleMicOn.value else false
     _uiState.update {
       it.copy(
         micStatusMessage =
@@ -573,6 +613,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
           else if (!actuallyEnabled) JarvisForegroundService.lastError.value
           else null,
         micUiState = syncedUiState,
+        userVisibleMicOn = syncedVisibleOn,
         micListeningActive = (syncedUiState == MicrophoneUiState.LISTENING),
         profileSettings =
           it.profileSettings.copy(
@@ -692,6 +733,8 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     val isCurrentlyOn =
       _uiState.value.profileSettings.backgroundServiceEnabled ||
         JarvisForegroundService.isRunning.value ||
+        JarvisForegroundService.userMicPreferenceOn.value ||
+        _uiState.value.userVisibleMicOn ||
         _uiState.value.micListeningActive
     if (isCurrentlyOn) {
       setPermanentMicrophoneEnabled(false)
@@ -992,14 +1035,31 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     _vmStatusBanner.value = null
   }
 
+  fun setGeminiVoiceName(gender: VoiceGender, voiceName: String) {
+    voiceCoordinator.updateGeminiVoiceName(gender, voiceName)
+    _vmStatusBanner.value =
+      true to
+        "${if (gender == VoiceGender.FEMALE) "নারী" else "পুরুষ"} AI ভয়েস নির্ধারণ করা হয়েছে: $voiceName (Gemini 3.1 Flash TTS)"
+    persistAsync()
+  }
+
   fun activateVoiceProfile(gender: VoiceGender) {
     _uiState.update { it.copy(voiceGender = gender) }
-    val p = _uiState.value.voiceSystem.profileFor(gender)
-    val usable = _uiState.value.voiceSystem.isActiveVoiceUsable(gender)
+    val vs = _uiState.value.voiceSystem
+    val p = vs.profileFor(gender)
+    val usable = vs.isActiveVoiceUsable(gender)
     val genderBn = if (gender == VoiceGender.MALE) "পুরুষ" else "নারী"
+    val activeLabel =
+      if (vs.providerKind == VoiceProviderKind.GEMINI_AI_VOICE) {
+        val gName =
+          if (gender == VoiceGender.FEMALE) vs.geminiVoiceName else vs.geminiMaleVoiceName
+        "Gemini 3.1 Flash TTS • $gName"
+      } else {
+        p.displayName
+      }
     _vmStatusBanner.value =
       if (usable) {
-        true to "$genderBn প্রোফাইল নির্বাচন ও সক্রিয় করা হয়েছে (${p.displayName})।"
+        true to "$genderBn প্রোফাইল নির্বাচন ও সক্রিয় করা হয়েছে ($activeLabel)।"
       } else {
         false to "$genderBn প্রোফাইল নির্বাচিত হয়েছে, তবে ভয়েস মডেল এখনো প্রস্তুত নয় (${p.modelStatus.bnLabel})। কোনো ডিফল্ট ভয়েস ব্যবহার করা হবে না।"
       }
@@ -1042,6 +1102,16 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
               providerHealthSummary = detail,
               connectionStatus =
                 when {
+                  kind == VoiceProviderKind.GEMINI_AI_VOICE ->
+                    when {
+                      !ok -> com.example.model.VoiceConnectionStatus.DEGRADED
+                      s.voiceSystem.connectionStatus == com.example.model.VoiceConnectionStatus.CONNECTED &&
+                        s.voiceSystem.lastProviderError == null ->
+                        com.example.model.VoiceConnectionStatus.CONNECTED
+                      else -> com.example.model.VoiceConnectionStatus.UNCONFIGURED
+                    }
+                  kind == VoiceProviderKind.GEMINI_LIVE_AUDIO_RESERVED ->
+                    com.example.model.VoiceConnectionStatus.UNCONFIGURED
                   proxyBaseUrl.trim().isBlank() || !proxyBaseUrl.trim().startsWith("https://") ->
                     com.example.model.VoiceConnectionStatus.UNCONFIGURED
                   !ok -> com.example.model.VoiceConnectionStatus.DEGRADED
@@ -1640,11 +1710,17 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         val firstAppAct = decision.actions.firstOrNull { it.type == PlannedActionType.NATIVE_OPEN_APP }
         val firstYtAct = decision.actions.firstOrNull { it.type == PlannedActionType.NATIVE_YOUTUBE_SEARCH }
         if (firstAppAct != null && firstAppAct.target.isNotBlank()) {
-          conversationContext = conversationContext.copy(lastApp = firstAppAct.target, lastTopic = firstAppAct.target, pendingClarification = null)
+          conversationContext =
+            conversationContext.copy(
+              lastApp = firstAppAct.target,
+              lastTopic = firstAppAct.target,
+              pendingClarification = null,
+            )
         } else if (firstYtAct != null) {
           conversationContext =
             conversationContext.copy(
               lastApp = "youtube",
+              lastLaunchedPackage = com.example.nativecontrol.NativeAndroidController.YOUTUBE_PACKAGE,
               lastTopic = "youtube",
               lastYouTubeQuery = firstYtAct.queryOrCode,
               pendingClarification = null,
@@ -2048,6 +2124,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
       PlannedActionType.NATIVE_READ_SCREEN -> "Inspect Active Screen Content"
       PlannedActionType.NATIVE_LOCK_SCREEN -> "Confirm Screen Lock"
       PlannedActionType.NATIVE_OPEN_NOTIFICATIONS -> "Open Android Notification Shade"
+      PlannedActionType.NATIVE_OPEN_QUICK_SETTINGS -> "Open Android Quick Settings Panel"
       PlannedActionType.NATIVE_READ_NOTIFICATIONS -> "Read Live Android Notifications"
       PlannedActionType.NATIVE_READ_SMS -> "Read Authorized SMS Inbox"
       PlannedActionType.NATIVE_READ_CLIPBOARD -> "Read Android Clipboard"
@@ -2083,9 +2160,11 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         val res = nativeController.launchApp(action.target)
         if (res.succeeded) {
           val resolvedName = res.launchedAppLabel ?: action.target
+          val resolvedPkg = res.launchedPackageName.orEmpty()
           conversationContext =
             conversationContext.copy(
               lastApp = resolvedName,
+              lastLaunchedPackage = resolvedPkg,
               lastTopic = resolvedName,
               pendingClarification = null,
               ambiguousAppCandidates = emptyList(),
@@ -2156,20 +2235,43 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
       PlannedActionType.NATIVE_YOUTUBE_SEARCH -> {
         val q = action.queryOrCode.trim()
-        val res = nativeController.searchYouTubeOnDevice(q)
+        val res = nativeController.executeVerifiedYouTubeSearch(q)
+        conversationContext =
+          conversationContext.copy(
+            lastApp = if (res.launchedPackageName != null) "youtube" else conversationContext.lastApp,
+            lastLaunchedPackage = res.launchedPackageName ?: conversationContext.lastLaunchedPackage,
+            lastTopic = "youtube",
+            lastYouTubeQuery = q,
+            pendingClarification = null,
+          )
         _uiState.update { s ->
           syncDerivedTabMirrors(
             s.copy(
               deviceOperator =
                 s.deviceOperator.copy(
-                  lastLaunchedApp = "youtube",
+                  lastLaunchedApp = res.launchedAppLabel ?: s.deviceOperator.lastLaunchedApp,
                   lastYouTubeQuery = q,
-                  lastYouTubeStatus = if (res.succeeded) "Searched \"$q\"" else "Search Failed",
+                  lastYouTubeStatus =
+                    when {
+                      res.succeeded -> "Verified Search: \"$q\""
+                      res.missingPermissionHint == "ACCESSIBILITY" -> "YouTube Opened — Accessibility Required"
+                      else -> "Search Not Verified"
+                    },
                 )
             )
           )
         }
-        StepOutcome(res.succeeded, res.message)
+        val feedback =
+          when {
+            res.succeeded && preferBn ->
+              "স্যার, ইউটিউব অ্যাপে \"$q\" সার্চ ফিল্ডে লিখে যাচাই করেছি এবং সার্চ সম্পন্ন করেছি।"
+            res.succeeded -> res.message
+            res.missingPermissionHint == "ACCESSIBILITY" && preferBn ->
+              "স্যার, ইউটিউব অ্যাপ খুলেছি, তবে সার্চ বাটনে ট্যাপ করে কিবোর্ডে \"$q\" লিখে যাচাই ও সার্চ করতে অ্যাক্সেসিবিলিটি সার্ভিস চালু থাকতে হবে। ${com.example.service.JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_BN} লেখাটি ক্লিপবোর্ডে কপি করে রেখেছি।"
+            preferBn -> "স্যার, ইউটিউবে \"$q\" সার্চটি সম্পূর্ণভাবে যাচাই করা যায়নি। ${res.message}"
+            else -> res.message
+          }
+        StepOutcome(res.succeeded, res.message, spokenFeedback = feedback)
       }
 
       PlannedActionType.NATIVE_WIFI_CONTROL -> {
@@ -2218,6 +2320,15 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
       PlannedActionType.NATIVE_CLICK_UI -> {
         val label = action.target.ifBlank { action.queryOrCode }
+        if (com.example.service.JarvisAccessibilityService.isIrreversibleSensitiveActionLabel(label)) {
+          val msg =
+            if (preferBn) {
+              "স্যার, নিরাপত্তা কারণে \"$label\"-এর মতো সেনসিটিভ বা অপরিবর্তনীয় বাটনে আমি আপনার সরাসরি নিশ্চিতকরণ ছাড়া ট্যাপ করি না। অনুগ্রহ করে নিজে নিশ্চিত করুন।"
+            } else {
+              "For your security, I will not automatically tap \"$label\" without your direct confirmation, Sir."
+            }
+          return StepOutcome(false, "Blocked auto-tap on sensitive/irreversible control \"$label\".", spokenFeedback = msg)
+        }
         val res = nativeController.clickUiText(label)
         if (res.succeeded && "like" in label.lowercase()) {
           _uiState.update { s ->
@@ -2227,8 +2338,13 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
           }
         }
         val failFeedback =
-          if (!res.succeeded && preferBn) "স্যার, স্ক্রিনে \"$label\" বাটনটি খুঁজে পাওয়া যায়নি বা অ্যাক্সেসিবিলিটি বন্ধ আছে।"
-          else null
+          if (!res.succeeded && preferBn) {
+            if (res.missingPermissionHint == "ACCESSIBILITY") {
+              "স্যার, \"$label\" বাটনে ট্যাপ করতে অ্যাক্সেসিবিলিটি সার্ভিস চালু করুন: ${com.example.service.JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_BN}"
+            } else {
+              "স্যার, স্ক্রিনে \"$label\" বাটনটি খুঁজে পাওয়া যায়নি।"
+            }
+          } else null
         StepOutcome(res.succeeded, res.message, spokenFeedback = failFeedback)
       }
 
@@ -2279,11 +2395,20 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
       PlannedActionType.NATIVE_OPEN_SEARCH_AND_TYPE -> {
         val q = action.queryOrCode.ifBlank { action.messageText }
-        val res = nativeController.openSearchAndType(q)
+        val res =
+          nativeController.executeVerifiedInAppSearch(
+            query = q,
+            expectedPackage = conversationContext.lastLaunchedPackage,
+            submitSearch = true,
+          )
         val failFeedback =
-          if (!res.succeeded && preferBn) "স্যার, সার্চ ফিল্ডে \"$q\" লেখা যায়নি; ক্লিপবোর্ডে কপি করে রেখেছি।"
-          else if (!res.succeeded) res.message
-          else null
+          when {
+            res.succeeded -> null
+            res.missingPermissionHint == "ACCESSIBILITY" && preferBn ->
+              "স্যার, অ্যাপের সার্চ ফিল্ডে \"$q\" লিখতে অ্যাক্সেসিবিলিটি সার্ভিস চালু করুন: ${com.example.service.JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_BN} লেখাটি ক্লিপবোর্ডে কপি করেছি।"
+            preferBn -> "স্যার, সার্চ ফিল্ডে \"$q\" লেখা ও যাচাই করা যায়নি; ক্লিপবোর্ডে কপি করে রেখেছি।"
+            else -> res.message
+          }
         StepOutcome(res.succeeded, res.message, spokenFeedback = failFeedback)
       }
 
@@ -2291,9 +2416,13 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         val control = action.target.ifBlank { "settings" }
         val res = nativeController.clickSmartControl(control)
         val failFeedback =
-          if (!res.succeeded && preferBn) "স্যার, বর্তমান অ্যাপে \"$control\" অপশনটি পাওয়া যায়নি বা অ্যাক্সেসিবিলিটি বন্ধ আছে।"
-          else if (!res.succeeded) res.message
-          else null
+          when {
+            res.succeeded -> null
+            res.missingPermissionHint == "ACCESSIBILITY" && preferBn ->
+              "স্যার, বর্তমান অ্যাপে \"$control\" নিয়ন্ত্রণ করতে অ্যাক্সেসিবিলিটি চালু করুন: ${com.example.service.JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_BN}"
+            preferBn -> "স্যার, বর্তমান অ্যাপে \"$control\" অপশনটি খুঁজে পাওয়া যায়নি।"
+            else -> res.message
+          }
         StepOutcome(res.succeeded, res.message, spokenFeedback = failFeedback)
       }
 
@@ -2349,8 +2478,18 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
       PlannedActionType.NATIVE_OPEN_NOTIFICATIONS -> {
         val res = nativeController.openNotificationsShade()
         val failFeedback =
-          if (!res.succeeded && preferBn) "স্যার, নোটিফিকেশন প্যানেল নামাতে অ্যাক্সেসিবিলিটি পারমিশন চালু করুন।"
-          else null
+          if (!res.succeeded && preferBn) {
+            "স্যার, নোটিফিকেশন প্যানেল নামাতে অ্যাক্সেসিবিলিটি সার্ভিস চালু করুন: ${com.example.service.JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_BN}"
+          } else null
+        StepOutcome(res.succeeded, res.message, spokenFeedback = failFeedback)
+      }
+
+      PlannedActionType.NATIVE_OPEN_QUICK_SETTINGS -> {
+        val res = nativeController.openQuickSettings()
+        val failFeedback =
+          if (!res.succeeded && preferBn) {
+            "স্যার, কুইক সেটিংস প্যানেল খুলতে অ্যাক্সেসিবিলিটি সার্ভিস চালু করুন: ${com.example.service.JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_BN}"
+          } else null
         StepOutcome(res.succeeded, res.message, spokenFeedback = failFeedback)
       }
 

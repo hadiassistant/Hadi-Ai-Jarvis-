@@ -35,6 +35,8 @@ class VoiceSystemCoordinator(
   private val onVoiceStateChanged: (VoiceSystemState) -> Unit,
   private val onStatusNote: (String) -> Unit,
   private val onSpeakingChanged: (Boolean) -> Unit,
+  private val geminiProviderOverride: GeminiAiVoiceProvider? = null,
+  private val hasInternetOverride: (() -> Boolean)? = null,
 ) : VoiceConfigurationRepository, RealTimeVoiceSession {
   private val stateProvider = initialStateProvider
 
@@ -51,6 +53,20 @@ class VoiceSystemCoordinator(
 
   private val _assistantAmplitude = MutableStateFlow(0f)
   override val assistantAmplitude: StateFlow<Float> = _assistantAmplitude.asStateFlow()
+
+  private val geminiVoiceProvider: GeminiAiVoiceProvider =
+    geminiProviderOverride ?: GeminiAiVoiceProvider(
+      context = context,
+      femaleVoiceNameProvider = { stateProvider().geminiVoiceName },
+      maleVoiceNameProvider = { stateProvider().geminiMaleVoiceName },
+      onSpeakingChanged = { speaking ->
+        _assistantSpeaking.value = speaking
+        onSpeakingChanged(speaking)
+      },
+      onAmplitudeChanged = { amp ->
+        _assistantAmplitude.value = amp
+      },
+    )
 
   private val proxyProvider =
     ElevenLabsProxyVoiceProvider(
@@ -79,20 +95,28 @@ class VoiceSystemCoordinator(
   override val proxyBaseUrl: String
     get() = stateProvider().proxyBaseUrl
 
-  // Permanently locked FALSE under the strict two-voice-only policy
+  // Permanently locked FALSE: never silently falls back to Android/Google/System TTS
   override val allowSilentFallback: Boolean = false
 
   override val activeProviderId: String
     get() = activeProviderKind.providerId
 
-  @Volatile private var lastGenderUsed: VoiceGender = VoiceGender.MALE
+  @Volatile private var lastGenderUsed: VoiceGender = VoiceGender.FEMALE
 
   override val activeVoiceId: String
-    get() = profileFor(lastGenderUsed).voiceId
+    get() {
+      val s = stateProvider()
+      return if (s.providerKind == VoiceProviderKind.GEMINI_AI_VOICE) {
+        GeminiAiVoiceProvider.resolveVoiceName(lastGenderUsed, s.geminiVoiceName, s.geminiMaleVoiceName)
+      } else {
+        profileFor(lastGenderUsed).voiceId
+      }
+    }
 
   fun recognitionProvider(): SpeechRecognitionProvider? = sttAdapter.speechRecognition
 
-  fun currentSynthesisProvider(): VoiceProvider = proxyProvider
+  fun currentSynthesisProvider(): VoiceProvider =
+    if (activeProviderKind == VoiceProviderKind.GEMINI_AI_VOICE) geminiVoiceProvider else proxyProvider
 
   override fun updateVoiceProfile(profile: VoiceProfile) {
     val cleanId = profile.voiceId.trim()
@@ -102,9 +126,10 @@ class VoiceSystemCoordinator(
       if (rejectedNonEmpty) {
         "অবৈধ বা প্লেসহোল্ডার Voice Model ID ('$cleanId') প্রত্যাখ্যান করা হয়েছে। শুধুমাত্র প্রকৃত এনরোল্ড ID গ্রহণযোগ্য।"
       } else null
+    val cur = stateProvider()
     val sanitized =
       profile.copy(
-        providerId = stateProvider().providerKind.providerId,
+        providerId = cur.providerKind.providerId,
         voiceId = if (valid) cleanId else "",
         lockedVoiceIdentity = true,
         modelStatus =
@@ -123,7 +148,6 @@ class VoiceSystemCoordinator(
           },
         lastTestSummary = rejectionNote ?: profile.lastTestSummary,
       )
-    val cur = stateProvider()
     val updated =
       if (sanitized.gender == VoiceGender.MALE) cur.copy(maleProfile = sanitized)
       else cur.copy(femaleProfile = sanitized)
@@ -144,7 +168,10 @@ class VoiceSystemCoordinator(
     val cur = stateProvider()
     val cleanUrl = proxyBaseUrl.trim()
     val invalidUrlNote =
-      if (cleanUrl.isNotBlank() && !ElevenLabsProxyVoiceProvider.isValidHttpsProxyUrl(cleanUrl)) {
+      if (kind != VoiceProviderKind.GEMINI_AI_VOICE &&
+        cleanUrl.isNotBlank() &&
+        !ElevenLabsProxyVoiceProvider.isValidHttpsProxyUrl(cleanUrl)
+      ) {
         "Proxy URL অবশ্যই বৈধ https:// ঠিকানা হতে হবে (userInfo/স্পেস ছাড়া)।"
       } else null
     val updated =
@@ -152,6 +179,7 @@ class VoiceSystemCoordinator(
         providerKind = kind,
         proxyBaseUrl = cleanUrl,
         proxyClientToken = clientToken.trim(),
+        connectionStatus = VoiceConnectionStatus.UNCONFIGURED,
         allowSilentFallback = false,
         lastProviderError = invalidUrlNote,
         maleProfile = cur.maleProfile.copy(providerId = kind.providerId),
@@ -163,7 +191,28 @@ class VoiceSystemCoordinator(
     }
   }
 
+  fun updateGeminiVoiceName(gender: VoiceGender, voiceName: String) {
+    val clean = voiceName.trim()
+    if (clean.isBlank()) return
+    val cur = stateProvider()
+    val updated =
+      if (gender == VoiceGender.FEMALE) cur.copy(geminiVoiceName = clean)
+      else cur.copy(geminiMaleVoiceName = clean)
+    onVoiceStateChanged(updated.copy(connectionStatus = computeConnectionStatus(updated), allowSilentFallback = false))
+    onStatusNote("Gemini AI ${if (gender == VoiceGender.FEMALE) "নারী" else "পুরুষ"} ভয়েস নির্ধারিত হয়েছে: $clean")
+  }
+
   private fun computeConnectionStatus(s: VoiceSystemState): VoiceConnectionStatus {
+    if (s.providerKind == VoiceProviderKind.GEMINI_AI_VOICE) {
+      return when {
+        s.lastProviderError != null -> VoiceConnectionStatus.DEGRADED
+        s.connectionStatus == VoiceConnectionStatus.CONNECTED -> VoiceConnectionStatus.CONNECTED
+        else -> VoiceConnectionStatus.UNCONFIGURED
+      }
+    }
+    if (s.providerKind == VoiceProviderKind.GEMINI_LIVE_AUDIO_RESERVED) {
+      return VoiceConnectionStatus.UNCONFIGURED
+    }
     val hasAnyRealId = s.maleProfile.hasRealVoiceId || s.femaleProfile.hasRealVoiceId
     return when {
       !ElevenLabsProxyVoiceProvider.isValidHttpsProxyUrl(s.proxyBaseUrl) ->
@@ -180,10 +229,14 @@ class VoiceSystemCoordinator(
   }
 
   override fun interruptAssistant() {
+    val wasSpeaking = _assistantSpeaking.value
+    geminiVoiceProvider.speechSynthesis.stop()
     proxyProvider.speechSynthesis.stop()
-    speechEngine.stopSpeaking()
     _assistantAmplitude.value = 0f
     _assistantSpeaking.value = false
+    if (wasSpeaking) {
+      onSpeakingChanged(false)
+    }
   }
 
   override fun startTurn(languageMode: SpeechLanguageMode) {
@@ -195,8 +248,9 @@ class VoiceSystemCoordinator(
     _userSpeaking.value = false
   }
 
-  private fun hasActiveInternet(): Boolean =
-    try {
+  private fun hasActiveInternet(): Boolean {
+    hasInternetOverride?.let { return it() }
+    return try {
       val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
       val net = cm?.activeNetwork
       val caps = if (net != null) cm.getNetworkCapabilities(net) else null
@@ -204,6 +258,7 @@ class VoiceSystemCoordinator(
     } catch (_: Throwable) {
       false
     }
+  }
 
   suspend fun enrollSampleViaProxy(
     gender: VoiceGender,
@@ -213,6 +268,13 @@ class VoiceSystemCoordinator(
   ): VoiceEnrollmentOutcome {
     val cur = stateProvider()
     val profile = cur.profileFor(gender)
+    if (cur.providerKind == VoiceProviderKind.GEMINI_AI_VOICE) {
+      return VoiceEnrollmentOutcome.Failed(
+        reasonCode = "GEMINI_PREBUILT_MODE",
+        errorMessage =
+          "Gemini 3.1 Flash TTS-এ কোনো ভয়েস স্যাম্পল আপলোড বা এনরোলমেন্টের প্রয়োজন নেই—স্বয়ংক্রিয় নারী AI ভয়েস ইতিমধ্যে প্রস্তুত। কাস্টম ক্লোনের জন্য Local Proxy বা ElevenLabs Proxy নির্বাচন করুন।",
+      )
+    }
     if (cur.providerKind == VoiceProviderKind.LOCAL_OPEN_SOURCE_PROXY) {
       return VoiceEnrollmentOutcome.Failed(
         reasonCode = "LOCAL_MODE_MANUAL_MOUNT",
@@ -242,7 +304,7 @@ class VoiceSystemCoordinator(
     val profile = cur.profileFor(gender)
     val genderBn = if (gender == VoiceGender.MALE) "পুরুষ" else "নারী"
 
-    // Automatic Bangla / English language tag selection WITHOUT changing the locked voice profile!
+    // Automatic Bangla / English language tag selection WITHOUT changing the locked voice identity!
     val resolvedLangTag = VoiceLanguageDetector.resolveLanguageTag(rawReply, profile.languagePreference)
 
     val emotion =
@@ -275,7 +337,79 @@ class VoiceSystemCoordinator(
       return plan to failed
     }
 
-    // Strict enrollment check before network
+    // Automatic Gemini 3.1 Flash TTS path via Firebase AI Logic (no proxy URL / no upload needed)
+    if (cur.providerKind == VoiceProviderKind.GEMINI_AI_VOICE) {
+      val lockedGeminiVoice =
+        GeminiAiVoiceProvider.resolveVoiceName(gender, cur.geminiVoiceName, cur.geminiMaleVoiceName)
+      if (!hasActiveInternet()) {
+        val failed =
+          SynthesisOutcome.Failed(
+            providerId = cur.providerKind.providerId,
+            reasonCode = "OFFLINE",
+            preservedVoiceId = lockedGeminiVoice,
+            errorMessage =
+              "ইন্টারনেট সংযোগ নেই — Gemini AI ভয়েস এখন তৈরি করা যাচ্ছে না। কোনো Android Default ভয়েস ব্যবহার করা হয়নি।",
+            isTransient = true,
+          )
+        onVoiceStateChanged(
+          cur.copy(
+            activeEmotion = emotion,
+            connectionStatus = VoiceConnectionStatus.DEGRADED,
+            lastProviderError = failed.errorMessage,
+            allowSilentFallback = false,
+          )
+        )
+        onStatusNote(failed.errorMessage)
+        return plan to failed
+      }
+
+      val geminiReq =
+        SynthesisRequest(
+          text = plan.effectiveText,
+          ssml = plan.ssmlText,
+          profile = profile.copy(voiceId = lockedGeminiVoice, modelId = GEMINI_TTS_MODEL_ID),
+          emotion = emotion,
+          speedMultiplier = plan.effectiveRate,
+          volume = volume,
+          languageTag = resolvedLangTag,
+          queueAdd = queueAdd,
+        )
+
+      val outcome = geminiVoiceProvider.speechSynthesis.synthesizeAndPlay(geminiReq)
+      when (outcome) {
+        is SynthesisOutcome.Started -> {
+          onVoiceStateChanged(
+            cur.copy(
+              activeEmotion = emotion,
+              connectionStatus = VoiceConnectionStatus.CONNECTED,
+              providerHealthSummary = outcome.detail,
+              lastProviderError = null,
+              allowSilentFallback = false,
+            )
+          )
+          onStatusNote(outcome.detail)
+        }
+        is SynthesisOutcome.Failed -> {
+          val nextConn =
+            when (outcome.reasonCode) {
+              "INTERRUPTED" -> cur.connectionStatus
+              else -> VoiceConnectionStatus.DEGRADED
+            }
+          onVoiceStateChanged(
+            cur.copy(
+              activeEmotion = emotion,
+              connectionStatus = nextConn,
+              lastProviderError = if (outcome.reasonCode == "INTERRUPTED") cur.lastProviderError else outcome.errorMessage,
+              allowSilentFallback = false,
+            )
+          )
+          onStatusNote(outcome.errorMessage)
+        }
+      }
+      return plan to outcome
+    }
+
+    // Strict enrollment check before network for custom cloned proxy providers
     if (!profile.hasRealVoiceId) {
       val modelSt =
         if (profile.hasStoredSample) com.example.model.VoiceModelStatus.SAMPLE_ONLY_NO_MODEL
@@ -412,6 +546,7 @@ class VoiceSystemCoordinator(
 
   suspend fun checkProviderHealth(kind: VoiceProviderKind): Pair<Boolean, String> =
     when (kind) {
+      VoiceProviderKind.GEMINI_AI_VOICE -> geminiVoiceProvider.healthCheck()
       VoiceProviderKind.LOCAL_OPEN_SOURCE_PROXY,
       VoiceProviderKind.ELEVENLABS_PROXY -> proxyProvider.healthCheck()
       VoiceProviderKind.GEMINI_LIVE_AUDIO_RESERVED ->

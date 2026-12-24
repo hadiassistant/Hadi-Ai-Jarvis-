@@ -167,7 +167,7 @@ fun PhoneOperatorScreen(
               }
             }
 
-            val opMicOn = state.micUiState != com.example.service.MicrophoneUiState.MICROPHONE_OFF
+            val opMicOn = state.userVisibleMicOn
             IconButton(
               onClick = onClickMic,
               modifier =
@@ -178,7 +178,7 @@ fun PhoneOperatorScreen(
             ) {
               Icon(
                 Icons.Rounded.Mic,
-                contentDescription = "Microphone: ${state.micUiState.label}",
+                contentDescription = "Microphone: ${if (opMicOn) "ON" else "OFF"}",
                 tint = if (opMicOn) JarvisColors.ObsidianBg else JarvisColors.GoldBright,
               )
             }

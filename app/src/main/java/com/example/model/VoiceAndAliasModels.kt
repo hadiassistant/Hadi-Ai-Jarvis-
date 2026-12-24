@@ -72,6 +72,16 @@ enum class VoiceProviderKind(
   val supportsTrueLaughter: Boolean,
   val isFreeFirst: Boolean = false,
 ) {
+  GEMINI_AI_VOICE(
+    providerId = "gemini_ai_voice",
+    label = "Gemini 3.1 Flash TTS (Firebase AI Logic)",
+    bnLabel = "স্বয়ংক্রিয় নারী AI ভয়েস (Firebase AI Logic • Gemini 3.1 Flash TTS)",
+    supportsStreaming = false,
+    supportsEmotionTags = true,
+    supportsVoiceCloningViaProxy = false,
+    supportsTrueLaughter = false,
+    isFreeFirst = true,
+  ),
   LOCAL_OPEN_SOURCE_PROXY(
     providerId = "local_open_source_proxy",
     label = "Local Open-Source Proxy (Free-First)",
@@ -165,6 +175,10 @@ enum class VoiceConnectionStatus(val label: String, val bnLabel: String) {
 
 const val AUTHORIZED_MALE_SOURCE_CLIP = "101.mp3"
 const val AUTHORIZED_FEMALE_SOURCE_CLIP = ""
+const val DEFAULT_GEMINI_FEMALE_VOICE_NAME = "Aoede"
+const val DEFAULT_GEMINI_MALE_VOICE_NAME = "Charon"
+val GEMINI_FEMALE_VOICE_OPTIONS = listOf("Aoede", "Kore", "Leda", "Zephyr")
+val GEMINI_MALE_VOICE_OPTIONS = listOf("Charon", "Puck")
 
 /**
  * Strictly validates that a voiceId is a real provider-issued ID and NOT a blank
@@ -343,7 +357,9 @@ data class DiagnosticReport(
 data class VoiceSystemState(
   val maleProfile: VoiceProfile = defaultMaleVoiceProfile(),
   val femaleProfile: VoiceProfile = defaultFemaleVoiceProfile(),
-  val providerKind: VoiceProviderKind = VoiceProviderKind.LOCAL_OPEN_SOURCE_PROXY,
+  val providerKind: VoiceProviderKind = VoiceProviderKind.GEMINI_AI_VOICE,
+  val geminiVoiceName: String = DEFAULT_GEMINI_FEMALE_VOICE_NAME,
+  val geminiMaleVoiceName: String = DEFAULT_GEMINI_MALE_VOICE_NAME,
   val proxyBaseUrl: String = "",
   val proxyClientToken: String = "", // Encrypted at rest via Android Keystore AES-256-GCM
   val maleInitialSeedConsumed: Boolean = false,
@@ -352,14 +368,32 @@ data class VoiceSystemState(
   val activeEmotion: EmotionalSpeechStyle = EmotionalSpeechStyle.WARM,
   val lastProviderError: String? = null,
   val romanticModeActive: Boolean = false,
-  val allowSilentFallback: Boolean = false, // Permanently false: strict two-voice-only policy
+  val allowSilentFallback: Boolean = false, // Permanently false: no silent Android/system TTS fallback
 ) {
   fun profileFor(gender: VoiceGender): VoiceProfile =
     if (gender == VoiceGender.MALE) maleProfile else femaleProfile
 
   fun isActiveVoiceUsable(gender: VoiceGender): Boolean {
+    if (providerKind == VoiceProviderKind.GEMINI_AI_VOICE) {
+      return true
+    }
     val p = profileFor(gender)
     val proxyOk = proxyBaseUrl.isNotBlank() && proxyBaseUrl.startsWith("https://")
     return proxyOk && p.isVoiceModelUsable && providerKind != VoiceProviderKind.GEMINI_LIVE_AUDIO_RESERVED
   }
 }
+
+/**
+ * Default runtime VoiceSystemState for JARVIS: automatically activates the generic,
+ * licensed feminine AI voice via Firebase AI Logic (Gemini 3.1 Flash TTS, "Aoede")
+ * with no manual upload or proxy required, while preserving the custom Male 101.mp3
+ * and Female upload slots intact.
+ */
+fun defaultAutomaticVoiceSystemState(): VoiceSystemState =
+  VoiceSystemState(
+    providerKind = VoiceProviderKind.GEMINI_AI_VOICE,
+    geminiVoiceName = DEFAULT_GEMINI_FEMALE_VOICE_NAME,
+    geminiMaleVoiceName = DEFAULT_GEMINI_MALE_VOICE_NAME,
+    connectionStatus = VoiceConnectionStatus.UNCONFIGURED,
+    allowSilentFallback = false,
+  )

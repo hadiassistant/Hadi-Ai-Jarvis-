@@ -233,6 +233,9 @@ fun JarvisAppRoot(viewModel: ShowroomViewModel = viewModel()) {
                   override val onSaveAndVerifyProvider: (VoiceProviderKind, String, String) -> Unit = { kind, url, token ->
                     viewModel.saveAndVerifyVoiceProvider(kind, url, token)
                   }
+                  override val onSelectGeminiVoice: (VoiceGender, String) -> Unit = { gender, voiceName ->
+                    viewModel.setGeminiVoiceName(gender, voiceName)
+                  }
                   override val onPickAudioFile: (VoiceGender) -> Unit = { gender ->
                     pendingVoicePickGender = gender
                     voiceDocumentPickerLauncher.launch(arrayOf("audio/*"))

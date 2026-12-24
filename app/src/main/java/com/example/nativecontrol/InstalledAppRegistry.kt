@@ -114,28 +114,44 @@ class InstalledAppRegistry(private val context: Context) {
       mapOf(
         "টেলিগ্রাম" to "telegram",
         "টেলীগ্রাম" to "telegram",
+        "টেলিগ্র্যাম" to "telegram",
+        "টেলীগ্র্যাম" to "telegram",
         "ইউটিউব" to "youtube",
         "ইউ টিউব" to "youtube",
+        "ইয়ুটিউব" to "youtube",
+        "ইয়ুটিউব" to "youtube",
+        "ইউটুব" to "youtube",
         "হোয়াটসঅ্যাপ" to "whatsapp",
         "হোয়াটসঅ্যাপ" to "whatsapp",
         "হোয়াটস অ্যাপ" to "whatsapp",
         "হোয়াটস অ্যাপ" to "whatsapp",
+        "হোয়াটস্যাপ" to "whatsapp",
+        "হোয়াটস্যাপ" to "whatsapp",
+        "ওয়াটসঅ্যাপ" to "whatsapp",
+        "ওয়াটসঅ্যাপ" to "whatsapp",
         "টার্মাক্স" to "termux",
         "টারমাক্স" to "termux",
+        "টার্মাকস" to "termux",
         "টার্মিনাল" to "termux",
         "ক্রোম" to "chrome",
         "গুগল ক্রোম" to "chrome",
         "সেটিংস" to "settings",
         "সেটিং" to "settings",
         "ক্যামেরা" to "camera",
+        "ক্যমেরা" to "camera",
         "ক্যালকুলেটর" to "calculator",
         "ক্যালেন্ডার" to "calendar",
         "স্পটিফাই" to "spotify",
         "ফেসবুক" to "facebook",
+        "ফেইসবুক" to "facebook",
         "মেসেঞ্জার" to "messenger",
+        "মেসেঞ্জর" to "messenger",
+        "মেসেন্জার" to "messenger",
         "ইনস্টাগ্রাম" to "instagram",
+        "ইন্সটাগ্রাম" to "instagram",
         "জিমেইল" to "gmail",
         "গ্যালারি" to "gallery",
+        "গ্যালারী" to "gallery",
         "ফটোস" to "photos",
         "ম্যাপস" to "maps",
         "গুগল ম্যাপস" to "maps",
@@ -146,20 +162,25 @@ class InstalledAppRegistry(private val context: Context) {
         "ফাইল" to "files",
         "ফাইল ম্যানেজার" to "files",
         "প্লে স্টোর" to "play store",
+        "প্লেস্টোর" to "play store",
         "চ্যাটজিপিটি" to "chatgpt",
         "চ্যাট জিপিটি" to "chatgpt",
+        "চ্যাট জি পি টি" to "chatgpt",
         "চাটজিপিটি" to "chatgpt",
         "চাট জিপিটি" to "chatgpt",
         "ওপেনএআই" to "chatgpt",
         "জেমিনি" to "gemini",
         "জেমিনাই" to "gemini",
+        "জেমেনি" to "gemini",
         "গুগল জেমিনি" to "gemini",
         "গুগল জেমিনাই" to "gemini",
         "ভিডমেট" to "vidmate",
+        "ভীডমেট" to "vidmate",
         "ভিটমেট" to "vidmate",
         "ভিড মেট" to "vidmate",
         "ভিট মেট" to "vidmate",
         "ভিডিওমেট" to "vidmate",
+        "ভিডিও মেট" to "vidmate",
         "টেলিগ্রাফ" to "telegram",
         "বিকাশ" to "bkash",
         "নগদ" to "nagad",
@@ -245,9 +266,12 @@ class InstalledAppRegistry(private val context: Context) {
     }
 
     fun normalizeQuery(raw: String): String {
-      val cleaned =
+      val preHyphenClean =
         raw.trim()
           .lowercase()
+          .replace(Regex("""-(?:এ|তে|এর)(?=\s|$|[।.,!?])"""), "")
+      val cleaned =
+        preHyphenClean
           .replace(nonWordRegex, " ")
           .replace(multiSpaceRegex, " ")
           .trim()
@@ -257,15 +281,45 @@ class InstalledAppRegistry(private val context: Context) {
       queryTransliterations.entries.firstOrNull { it.key.replace(" ", "") == compact }?.let {
         return it.value
       }
-      // Strip common trailing Bengali locatives/particles (e.g., "চ্যাটজিপিটিতে" -> "chatgpt")
+      // Strip common possessive prefixes & trailing Bengali locatives/particles (e.g., "আমার ফোনের camera" -> "camera")
       val deSuffixed =
         cleaned
+          .removePrefix("আমার ফোনের ")
+          .removePrefix("এই ফোনের ")
+          .removePrefix("ফোনের ")
+          .removePrefix("আমার ")
+          .removePrefix("my phone s ")
+          .removePrefix("my phone ")
+          .removePrefix("my ")
+          .removeSuffix(" অ্যাপটি")
+          .removeSuffix(" অ্যাপটা")
+          .removeSuffix(" অ্যাপ")
           .removeSuffix("অ্যাপটি")
           .removeSuffix("অ্যাপটা")
           .removeSuffix("অ্যাপ")
           .removeSuffix(" app")
+          .replace(Regex("""\s+(?:এ|তে|এর)$"""), "")
           .trim()
       queryTransliterations[deSuffixed]?.let { return it }
+      val deSuffixedCompact = deSuffixed.replace(" ", "")
+      queryTransliterations.entries.firstOrNull { it.key.replace(" ", "") == deSuffixedCompact }?.let {
+        return it.value
+      }
+      // Also strip Bengali locative suffixes attached directly to Bengali transliterations (e.g. "চ্যাটজিপিটিতে" -> "chatgpt")
+      if (deSuffixed.any { it in '\u0980'..'\u09FF' }) {
+        val bnStem =
+          deSuffixed
+            .removeSuffix("টিতে")
+            .removeSuffix("টাতে")
+            .removeSuffix("তে")
+            .removeSuffix("এ")
+            .trim()
+        queryTransliterations[bnStem]?.let { return it }
+        val bnStemCompact = bnStem.replace(" ", "")
+        queryTransliterations.entries.firstOrNull { it.key.replace(" ", "") == bnStemCompact }?.let {
+          return it.value
+        }
+      }
       return deSuffixed.ifBlank { cleaned }
     }
 
@@ -414,8 +468,16 @@ class InstalledAppRegistry(private val context: Context) {
       // Fuzzy Levenshtein similarity against compact label & significant package segments
       if (compactQuery.length >= 4 && lblCompact.isNotEmpty()) {
         val sim = similarityRatio(compactQuery, lblCompact)
-        if (sim >= 0.76) {
-          best = max(best, sim * 0.94)
+        val minFuzzy = if (compactQuery.length >= 6 && lblCompact.length >= 6) 0.70 else 0.76
+        if (sim >= minFuzzy) {
+          best = max(best, if (sim >= 0.76) sim * 0.94 else 0.72 + (sim - 0.70) * 0.5)
+        }
+      }
+      if (compactQuery.length >= 5 && lblCompact.length >= 5) {
+        val qSkel = consonantSkeleton(compactQuery)
+        val lSkel = consonantSkeleton(lblCompact)
+        if (qSkel.length >= 4 && qSkel == lSkel) {
+          best = max(best, 0.82)
         }
       }
       if (compactQuery.length >= 5) {
@@ -432,6 +494,9 @@ class InstalledAppRegistry(private val context: Context) {
 
       return best.coerceIn(0.0, 1.0)
     }
+
+    private fun consonantSkeleton(s: String): String =
+      s.lowercase().filter { it in 'a'..'z' && it !in "aeiou" }
 
     internal fun similarityRatio(a: String, b: String): Double {
       if (a == b) return 1.0

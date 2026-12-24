@@ -434,7 +434,15 @@ class JarvisStateStore(private val context: Context) {
         if (voiceObj != null) {
           val kind =
             VoiceProviderKind.entries.firstOrNull { it.providerId == voiceObj.optString("providerId") }
-              ?: VoiceProviderKind.LOCAL_OPEN_SOURCE_PROXY
+              ?: VoiceProviderKind.GEMINI_AI_VOICE
+          val geminiVoiceName =
+            voiceObj.optString("geminiVoiceName", com.example.model.DEFAULT_GEMINI_FEMALE_VOICE_NAME)
+              .trim()
+              .ifBlank { com.example.model.DEFAULT_GEMINI_FEMALE_VOICE_NAME }
+          val geminiMaleVoiceName =
+            voiceObj.optString("geminiMaleVoiceName", com.example.model.DEFAULT_GEMINI_MALE_VOICE_NAME)
+              .trim()
+              .ifBlank { com.example.model.DEFAULT_GEMINI_MALE_VOICE_NAME }
           val proxyUrl = voiceObj.optString("proxyBaseUrl", "").trim()
           val proxyClientToken = voiceObj.optString("proxyClientToken", "").trim()
           val maleSeedConsumed = voiceObj.optBoolean("maleInitialSeedConsumed", false)
@@ -446,6 +454,10 @@ class JarvisStateStore(private val context: Context) {
           val hasAnyRealId = maleProf.hasRealVoiceId || femaleProf.hasRealVoiceId
           val connStatus =
             when {
+              kind == VoiceProviderKind.GEMINI_AI_VOICE ->
+                VoiceConnectionStatus.UNCONFIGURED
+              kind == VoiceProviderKind.GEMINI_LIVE_AUDIO_RESERVED ->
+                VoiceConnectionStatus.UNCONFIGURED
               !com.example.voice.ElevenLabsProxyVoiceProvider.isValidHttpsProxyUrl(proxyUrl) ->
                 VoiceConnectionStatus.UNCONFIGURED
               !hasAnyRealId -> VoiceConnectionStatus.ENROLLMENT_REQUIRED
@@ -455,6 +467,8 @@ class JarvisStateStore(private val context: Context) {
             maleProfile = maleProf,
             femaleProfile = femaleProf,
             providerKind = kind,
+            geminiVoiceName = geminiVoiceName,
+            geminiMaleVoiceName = geminiMaleVoiceName,
             proxyBaseUrl = proxyUrl,
             proxyClientToken = proxyClientToken,
             maleInitialSeedConsumed = maleSeedConsumed,
@@ -721,6 +735,8 @@ class JarvisStateStore(private val context: Context) {
         "voiceSystem",
         JSONObject().apply {
           put("providerId", vs.providerKind.providerId)
+          put("geminiVoiceName", vs.geminiVoiceName)
+          put("geminiMaleVoiceName", vs.geminiMaleVoiceName)
           put("proxyBaseUrl", vs.proxyBaseUrl)
           put("proxyClientToken", vs.proxyClientToken)
           put("maleInitialSeedConsumed", vs.maleInitialSeedConsumed)

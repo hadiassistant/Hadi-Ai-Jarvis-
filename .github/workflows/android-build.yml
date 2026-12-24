@@ -49,9 +49,12 @@ jobs:
           fi
 
       - name: Run full unit & Robolectric test suite
-        run: ./gradlew :app:testDebugUnitTest --stacktrace --console=plain
+        run: |
+          mkdir -p build-logs
+          set -o pipefail
+          ./gradlew :app:testDebugUnitTest --stacktrace --info --console=plain 2>&1 | tee build-logs/test-debug-unit-test.log
 
-      - name: Upload unit & Robolectric test reports (even on failure)
+      - name: Upload unit & Robolectric test reports and full failure logs (even on failure)
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -59,19 +62,42 @@ jobs:
           path: |
             app/build/reports/tests/testDebugUnitTest/
             app/build/test-results/testDebugUnitTest/
+            build-logs/test-debug-unit-test.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Run Android Lint
+        run: |
+          mkdir -p build-logs
+          set -o pipefail
+          ./gradlew :app:lintDebug --stacktrace --console=plain 2>&1 | tee build-logs/lint-debug.log
+
+      - name: Upload Android Lint reports and logs (even on failure)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-lint-reports
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+            build-logs/lint-debug.log
           if-no-files-found: warn
           retention-days: 14
 
       - name: Build Debug APK
         env:
           VOICE_PROXY_BASE_URL: ${{ vars.VOICE_PROXY_BASE_URL }}
-        run: ./gradlew :app:assembleDebug --console=plain
+        run: |
+          ./gradlew :app:assembleDebug --stacktrace --console=plain
+          sha256sum app/build/outputs/apk/debug/app-debug.apk > app/build/outputs/apk/debug/app-debug.apk.sha256
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: jarvis-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/app-debug.apk.sha256
           retention-days: 14
 
       - name: Build Signed Release APK (when keystore secret is configured)
@@ -90,7 +116,7 @@ jobs:
           echo "$UPLOAD_KEYSTORE_B64" | base64 --decode > my-upload-key.jks
           trap 'rm -f my-upload-key.jks' EXIT
           export KEYSTORE_PATH="$PWD/my-upload-key.jks"
-          ./gradlew :app:assembleRelease --console=plain
+          ./gradlew :app:assembleRelease --stacktrace --console=plain
           echo "built=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload Signed Release APK artifact

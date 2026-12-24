@@ -32,23 +32,64 @@ class JarvisSpeechEngine(private val context: Context) {
   private val mainHandler = Handler(Looper.getMainLooper())
   private var speechRecognizer: SpeechRecognizer? = null
   private var activeFinishedFlag: java.util.concurrent.atomic.AtomicBoolean? = null
+  private val requestSequence = java.util.concurrent.atomic.AtomicLong(0L)
   private var tts: TextToSpeech? = null
   private var ttsReady: Boolean = false
   @Volatile private var activeUtteranceId: String? = null
   private var activeBands = FloatArray(8) { 0f }
+  @Volatile private var neuralSpeechReady: Boolean = false
+  @Volatile private var neuralSpeechHandler: (
+    text: String,
+    gender: VoiceGender,
+    languageMode: SpeechLanguageMode,
+    voiceSpeed: Float,
+    voiceVolume: Float,
+    queueAdd: Boolean,
+    onStatus: (String) -> Unit,
+  ) -> Boolean = { _, _, _, _, _, _, _ -> false }
+  @Volatile private var neuralStopHandler: () -> Unit = {}
 
   val isRecognitionSupported: Boolean
     get() = SpeechRecognizer.isRecognitionAvailable(context)
 
-  fun initTts(onStatus: (String) -> Unit, onSpeakingChanged: (Boolean) -> Unit) {
-    // STRICT TWO-VOICE-ONLY POLICY:
-    // Android Default TTS / Google TTS / System Voices are permanently disabled.
-    ttsReady = false
-    onSpeakingChanged(false)
-    onStatus("Android/System TTS নিষ্ক্রিয় — শুধুমাত্র অনুমোদিত পুরুষ ও নারী ভয়েস ব্যবহার করা হবে।")
+  /**
+   * Attaches the active neural AI speech pipeline (e.g., Gemini 3.1 Flash TTS via
+   * Firebase AI Logic or configured HTTPS voice proxy). Never uses Android system TTS.
+   */
+  fun setNeuralSpeechHandler(
+    isReady: Boolean = true,
+    onStop: () -> Unit = {},
+    handler: (
+      text: String,
+      gender: VoiceGender,
+      languageMode: SpeechLanguageMode,
+      voiceSpeed: Float,
+      voiceVolume: Float,
+      queueAdd: Boolean,
+      onStatus: (String) -> Unit,
+    ) -> Boolean,
+  ) {
+    neuralSpeechReady = isReady
+    neuralStopHandler = onStop
+    neuralSpeechHandler = handler
   }
 
-  @Suppress("UNUSED_PARAMETER")
+  fun clearNeuralSpeechHandler() {
+    neuralSpeechReady = false
+    neuralStopHandler = {}
+    neuralSpeechHandler = { _, _, _, _, _, _, _ -> false }
+  }
+
+  fun initTts(onStatus: (String) -> Unit, onSpeakingChanged: (Boolean) -> Unit) {
+    ttsReady = neuralSpeechReady
+    onSpeakingChanged(false)
+    if (neuralSpeechReady) {
+      onStatus("স্বয়ংক্রিয় AI ভয়েস পাইপলাইন প্রস্তুত (Gemini 3.1 Flash TTS • Android Default TTS নিষ্ক্রিয়)।")
+    } else {
+      onStatus("AI ভয়েস পাইপলাইন এখনো যুক্ত হয়নি — Android/System TTS নিষ্ক্রিয় রাখা হয়েছে।")
+    }
+  }
+
   fun speak(
     text: String,
     gender: VoiceGender,
@@ -58,15 +99,22 @@ class JarvisSpeechEngine(private val context: Context) {
     queueAdd: Boolean = false,
     onStatus: (String) -> Unit,
   ): Boolean {
-    onStatus("Android Default TTS নিষ্ক্রিয় রাখা হয়েছে। অন্য কোনো ভয়েস ব্যবহার করা হয়নি।")
-    return false
+    if (text.isBlank()) return false
+    if (!neuralSpeechReady) {
+      onStatus("AI ভয়েস আউটপুট প্রস্তুত নয়। Android Default / System TTS ব্যবহার করা হয়নি।")
+      return false
+    }
+    return neuralSpeechHandler(
+      text,
+      gender,
+      languageMode,
+      voiceSpeed,
+      voiceVolume,
+      queueAdd,
+      onStatus,
+    )
   }
 
-  /**
-   * Permanently disabled under the strict two-voice-only policy.
-   * Always returns `false` and never invokes Android/Google/System TTS.
-   */
-  @Suppress("UNUSED_PARAMETER")
   fun speakWithProfile(
     text: String,
     profile: com.example.model.VoiceProfile,
@@ -77,12 +125,29 @@ class JarvisSpeechEngine(private val context: Context) {
     queueAdd: Boolean = false,
     onStatus: (String) -> Unit,
   ): Boolean {
-    onStatus("Android/System TTS সম্পূর্ণ নিষ্ক্রিয়। শুধুমাত্র অনুমোদিত পুরুষ/নারী ভয়েস প্রক্সি ব্যবহার করা হয়।")
-    return false
+    if (text.isBlank()) return false
+    if (!neuralSpeechReady) {
+      onStatus("AI ভয়েস আউটপুট প্রস্তুত নয়। Android Default / System TTS ব্যবহার করা হয়নি।")
+      return false
+    }
+    val effectiveSpeed = (profile.speed * emotion.rateMultiplier * userSpeedMultiplier).coerceIn(0.6f, 1.65f)
+    return neuralSpeechHandler(
+      text,
+      profile.gender,
+      languageMode,
+      effectiveSpeed,
+      voiceVolume,
+      queueAdd,
+      onStatus,
+    )
   }
 
   fun stopSpeaking() {
     activeUtteranceId = null
+    try {
+      neuralStopHandler()
+    } catch (_: Throwable) {
+    }
     try {
       tts?.stop()
     } catch (_: Throwable) {
@@ -99,7 +164,9 @@ class JarvisSpeechEngine(private val context: Context) {
     preferOffline: Boolean = false,
     onResultsWithConfidence: ((List<String>, FloatArray?) -> Unit)? = null,
   ) {
+    val myRequest = requestSequence.incrementAndGet()
     mainHandler.post {
+      if (requestSequence.get() != myRequest) return@post
       if (!SpeechRecognizer.isRecognitionAvailable(context)) {
         onError(
           if (languageMode == SpeechLanguageMode.ENGLISH) {
@@ -222,6 +289,7 @@ class JarvisSpeechEngine(private val context: Context) {
   }
 
   fun stopListening() {
+    requestSequence.incrementAndGet()
     mainHandler.post { stopListeningInternal() }
   }
 

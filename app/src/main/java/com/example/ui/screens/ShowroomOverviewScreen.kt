@@ -399,33 +399,16 @@ fun ShowroomOverviewScreen(
           .navigationBarsPadding()
           .padding(horizontal = 20.dp, vertical = 16.dp),
     ) {
-      val micUiState = state.micUiState
-      val isOfflineWaiting =
-        micUiState == com.example.service.MicrophoneUiState.MICROPHONE_OFF &&
-          state.micStatusReason?.contains("internet", ignoreCase = true) == true
-      val micBadgeColor =
-        when {
-          micUiState == com.example.service.MicrophoneUiState.LISTENING -> Color(0xFF86EFAC)
-          micUiState == com.example.service.MicrophoneUiState.PROCESSING ||
-            micUiState == com.example.service.MicrophoneUiState.SPEAKING ||
-            micUiState == com.example.service.MicrophoneUiState.STARTING -> JarvisColors.SolarFilament
-          micUiState == com.example.service.MicrophoneUiState.RECONNECTING || isOfflineWaiting -> Color(0xFFFBBF24)
-          else -> JarvisColors.TextSecondary
-        }
-      val micBadgeText =
-        when {
-          micUiState == com.example.service.MicrophoneUiState.LISTENING -> "ON • LISTENING"
-          isOfflineWaiting -> "OFF • NO INTERNET"
-          micUiState == com.example.service.MicrophoneUiState.MICROPHONE_OFF -> "OFF"
-          else -> micUiState.label
-        }
+      val micIsOn = state.userVisibleMicOn
+      val micBadgeColor = if (micIsOn) Color(0xFF86EFAC) else JarvisColors.TextSecondary
+      val micBadgeText = if (micIsOn) "ON" else "OFF"
 
       Column(
         modifier = Modifier.align(Alignment.BottomCenter),
         horizontalAlignment = Alignment.CenterHorizontally,
       ) {
         GoldenCoreMicButton(
-          isListening = micUiState == com.example.service.MicrophoneUiState.LISTENING,
+          isListening = micIsOn,
           voiceLevel = state.voiceAmplitude,
           waveformBands = state.voiceWaveformBands,
           revealProgress = micReveal,

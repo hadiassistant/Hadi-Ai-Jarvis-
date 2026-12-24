@@ -25,9 +25,9 @@ enum class NativeBridgeCapability(
     prototypeStatus = "ACTIVE (Live Android Hardware Telemetry)",
   ),
   TEXT_TO_SPEECH(
-    featureName = "Authorized Two-Voice Cloned Output (Strict)",
-    requiredAndroidPermissionOrService = "HTTPS Voice Proxy (ElevenLabs Cloned Voice IDs Only — System TTS Disabled)",
-    prototypeStatus = "PENDING VOICE ENROLLMENT & HTTPS PROXY (No default/system fallback allowed)",
+    featureName = "Automatic Female AI Voice (Gemini 3.1 Flash TTS) & Optional Cloned Voice Proxy",
+    requiredAndroidPermissionOrService = "Firebase AI Logic (gemini-3.1-flash-tts-preview via App Check) / Optional HTTPS Voice Proxy (System TTS Disabled)",
+    prototypeStatus = "PENDING VOICE ENROLLMENT FOR CUSTOM CLONE • GEMINI AI VOICE AUTO-ACTIVE (No default/system fallback allowed)",
   ),
   APP_AUTOMATION(
     featureName = "Launch Installed Apps & System Navigation",

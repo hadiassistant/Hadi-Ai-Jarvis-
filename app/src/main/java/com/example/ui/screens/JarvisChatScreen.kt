@@ -463,10 +463,10 @@ fun JarvisChatScreen(
             placeholder = {
               Text(
                 text =
-                  when (state.micUiState) {
-                    com.example.service.MicrophoneUiState.MICROPHONE_OFF ->
-                      "বাংলায় বলুন বা লিখুন (যেমন: জার্ভিস, টেলিগ্রাম খোলো)..."
-                    else -> "${state.micUiState.label} • ${state.micUiState.bnLabel}"
+                  if (!state.userVisibleMicOn) {
+                    "বাংলায় বলুন বা লিখুন (যেমন: জার্ভিস, টেলিগ্রাম খোলো)..."
+                  } else {
+                    "মাইক্রোফোন ON • বাংলায় বা ইংরেজিতে বলুন বা লিখুন..."
                   },
                 fontSize = 12.5.sp,
               )
@@ -499,7 +499,7 @@ fun JarvisChatScreen(
             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send command", tint = JarvisColors.ObsidianBg)
           }
 
-          val micOn = state.micUiState != com.example.service.MicrophoneUiState.MICROPHONE_OFF
+          val micOn = state.userVisibleMicOn
           IconButton(
             onClick = onClickMic,
             modifier =
@@ -510,7 +510,7 @@ fun JarvisChatScreen(
           ) {
             Icon(
               Icons.Rounded.Mic,
-              contentDescription = "Microphone: ${state.micUiState.label}",
+              contentDescription = "Microphone: ${if (micOn) "ON" else "OFF"}",
               tint = if (micOn) JarvisColors.ObsidianBg else JarvisColors.GoldBright,
             )
           }

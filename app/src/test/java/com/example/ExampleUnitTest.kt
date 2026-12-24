@@ -1146,8 +1146,11 @@ class ExampleUnitTest {
     assertEquals(16, parsed.bitsPerSample)
     assertEquals(2.0, parsed.durationSec, 0.001)
 
-    // 7. isActiveVoiceUsable stays strictly false until HTTPS proxy + real voiceId + enrolled/verified status
-    val vsDefault = com.example.model.VoiceSystemState()
+    // 7. isActiveVoiceUsable stays strictly false for custom proxy providers until HTTPS proxy + real voiceId + enrolled/verified status
+    val vsDefault =
+      com.example.model.VoiceSystemState(
+        providerKind = com.example.model.VoiceProviderKind.LOCAL_OPEN_SOURCE_PROXY,
+      )
     assertFalse(vsDefault.isActiveVoiceUsable(com.example.model.VoiceGender.MALE))
     assertFalse(vsDefault.isActiveVoiceUsable(com.example.model.VoiceGender.FEMALE))
     val vsReady =
@@ -1756,5 +1759,654 @@ class ExampleUnitTest {
     val draftMsg = OfflineCommandProcessor.tryHandle("আমাকে একটা মেসেজ লিখে দাও", telemetry)
     assertFalse("Message drafting request must prepare text via AI, not execute/send", draftMsg.handledLocally)
     assertTrue(draftMsg.actions.isEmpty())
+  }
+
+  @Test
+  fun binaryOnOffAndBatteryEmergencyRulesWithLongSilenceAndRepeatedCommands() {
+    var snap = com.example.service.MicrophoneStateController.MicSnapshot()
+    assertFalse(snap.userVisibleMicOn)
+
+    // 1. One ON tap -> strictly binary ON
+    val (onSnap, onEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        snap,
+        com.example.service.MicrophoneStateController.MicControlEvent.ManualOn(hasPermission = true, hasInternet = true),
+      )
+    snap = onSnap
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.START_CAPTURE, onEffect)
+    assertTrue(snap.userPreferenceOn)
+    assertTrue(snap.userVisibleMicOn)
+
+    // Hardware opens
+    snap =
+      com.example.service.MicrophoneStateController.reduce(
+        snap,
+        com.example.service.MicrophoneStateController.MicControlEvent.HardwareCaptureChanged(true),
+      ).first
+    assertTrue(snap.userVisibleMicOn)
+
+    // 3. Simulated silence for > 2 minutes (15 cycles x 10s = 150s) -> keeps healthy capture alive, NEVER destroys/restarts
+    repeat(15) {
+      val (silenceSnap, silenceEffect) =
+        com.example.service.MicrophoneStateController.reduce(
+          snap,
+          com.example.service.MicrophoneStateController.MicControlEvent.SilenceDetected,
+        )
+      assertEquals(
+        com.example.service.MicrophoneStateController.MicSideEffect.NONE,
+        silenceEffect,
+      )
+      assertTrue("Silence must preserve active healthy capture session", silenceSnap.hardwareCapturing)
+      assertTrue("Silence must preserve userPreferenceOn", silenceSnap.userPreferenceOn)
+      assertTrue("Silence must keep binary indicator ON", silenceSnap.userVisibleMicOn)
+      snap = silenceSnap
+    }
+
+    // 3b. When SpeechRecognizer explicitly released hardware on silence handoff, resume cleanly while staying ON
+    val releasedOnHandoff =
+      com.example.service.MicrophoneStateController.reduce(
+        snap,
+        com.example.service.MicrophoneStateController.MicControlEvent.HardwareCaptureChanged(false),
+      ).first
+    val (handoffSilenceSnap, handoffSilenceEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        releasedOnHandoff,
+        com.example.service.MicrophoneStateController.MicControlEvent.SilenceDetected,
+      )
+    assertEquals(
+      com.example.service.MicrophoneStateController.MicSideEffect.SCHEDULE_VAD_RESUME_AFTER_SILENCE,
+      handoffSilenceEffect,
+    )
+    assertTrue(handoffSilenceSnap.userPreferenceOn)
+    assertTrue(handoffSilenceSnap.userVisibleMicOn)
+    snap =
+      com.example.service.MicrophoneStateController.reduce(
+        handoffSilenceSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.HardwareCaptureChanged(true),
+      ).first
+    assertTrue(snap.userVisibleMicOn)
+
+    // 4 & 5. Repeated speech commands & speech completion keep binary indicator ON
+    repeat(4) {
+      snap =
+        com.example.service.MicrophoneStateController.reduce(
+          snap,
+          com.example.service.MicrophoneStateController.MicControlEvent.HardwareCaptureChanged(false),
+        ).first
+      assertTrue("Speech completion must keep binary indicator ON", snap.userVisibleMicOn)
+      snap =
+        com.example.service.MicrophoneStateController.reduce(
+          snap,
+          com.example.service.MicrophoneStateController.MicControlEvent.HardwareCaptureChanged(true),
+        ).first
+      assertTrue(snap.userVisibleMicOn)
+    }
+
+    // 6. JARVIS TTS playback (start & finish) keeps binary indicator ON and resumes listening
+    val (ttsStart, ttsStartEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        snap,
+        com.example.service.MicrophoneStateController.MicControlEvent.AssistantSpeakingChanged(true),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.PAUSE_FOR_ECHO_GUARD, ttsStartEffect)
+    assertTrue("TTS playback must keep binary indicator ON", ttsStart.userVisibleMicOn)
+    val (ttsEnd, ttsEndEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        ttsStart,
+        com.example.service.MicrophoneStateController.MicControlEvent.AssistantSpeakingChanged(false),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.SCHEDULE_VAD_RESUME_AFTER_SPEECH, ttsEndEffect)
+    assertTrue(ttsEnd.userVisibleMicOn)
+    snap =
+      com.example.service.MicrophoneStateController.reduce(
+        ttsEnd,
+        com.example.service.MicrophoneStateController.MicControlEvent.HardwareCaptureChanged(true),
+      ).first
+
+    // 9. Battery falls to 5% -> emergency pause, binary OFF, userPreferenceOn preserved
+    val (lowBatSnap, lowBatEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        snap,
+        com.example.service.MicrophoneStateController.MicControlEvent.BatteryLevelChanged(5),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.STOP_CAPTURE_LOW_BATTERY, lowBatEffect)
+    assertTrue(lowBatSnap.userPreferenceOn)
+    assertTrue(lowBatSnap.lowBatteryPaused)
+    assertFalse(lowBatSnap.hardwareCapturing)
+    assertEquals(com.example.service.BackgroundListeningState.PAUSED_LOW_BATTERY, lowBatSnap.listeningState)
+    assertEquals(com.example.service.MicrophoneUiState.MICROPHONE_OFF, lowBatSnap.uiState)
+    assertFalse("Battery <= 5% must display OFF", lowBatSnap.userVisibleMicOn)
+
+    // 13. Stale HardwareCaptureChanged(true) while paused for low battery must be ignored!
+    val (staleHwSnap, staleHwEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        lowBatSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.HardwareCaptureChanged(true),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, staleHwEffect)
+    assertFalse(staleHwSnap.hardwareCapturing)
+    assertFalse(staleHwSnap.userVisibleMicOn)
+    assertEquals(com.example.service.BackgroundListeningState.PAUSED_LOW_BATTERY, staleHwSnap.listeningState)
+
+    // Network restore while battery <= 5% must NOT resume capture
+    val (netWhileLowBat, netWhileLowBatEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        lowBatSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.NetworkRestored,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, netWhileLowBatEffect)
+    assertFalse(netWhileLowBat.userVisibleMicOn)
+
+    // Duplicate BatteryLevelChanged(4%) while already paused -> NONE (no loop)
+    val (_, dupLowBatEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        lowBatSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.BatteryLevelChanged(4),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, dupLowBatEffect)
+
+    // 10. Battery recovers above 5% (6%) with internet ON -> auto-resumes & binary ON
+    val (recoveredSnap, recoveredEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        lowBatSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.BatteryLevelChanged(6),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.START_CAPTURE, recoveredEffect)
+    assertFalse(recoveredSnap.lowBatteryPaused)
+    assertTrue(recoveredSnap.userVisibleMicOn)
+
+    // Battery recovers above 5% while internet is LOST -> waits in PAUSED_NO_INTERNET (stays OFF)
+    val (lowBatOffline, _) =
+      com.example.service.MicrophoneStateController.reduce(
+        lowBatSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.NetworkLost,
+      )
+    val (recoveredOffline, recoveredOfflineEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        lowBatOffline,
+        com.example.service.MicrophoneStateController.MicControlEvent.BatteryLevelChanged(10),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.STOP_CAPTURE_NO_INTERNET, recoveredOfflineEffect)
+    assertFalse(recoveredOffline.lowBatteryPaused)
+    assertEquals(com.example.service.BackgroundListeningState.PAUSED_NO_INTERNET, recoveredOffline.listeningState)
+    assertFalse(recoveredOffline.userVisibleMicOn)
+
+    // 2. Manual OFF -> binary OFF, clears preference
+    val (manualOffSnap, manualOffEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        recoveredSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.ManualOff,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.STOP_SERVICE_USER_OFF, manualOffEffect)
+    assertFalse(manualOffSnap.userPreferenceOn)
+    assertFalse(manualOffSnap.userVisibleMicOn)
+
+    // 8 & 10. Battery drop/recovery + internet loss/return after manual OFF must stay OFF
+    val afterBatCycle =
+      com.example.service.MicrophoneStateController.reduce(
+        com.example.service.MicrophoneStateController.reduce(
+          manualOffSnap,
+          com.example.service.MicrophoneStateController.MicControlEvent.BatteryLevelChanged(3),
+        ).first,
+        com.example.service.MicrophoneStateController.MicControlEvent.BatteryLevelChanged(25),
+      ).first
+    assertFalse(afterBatCycle.userPreferenceOn)
+    assertFalse(afterBatCycle.userVisibleMicOn)
+
+    val (afterNetCycle, afterNetEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        com.example.service.MicrophoneStateController.reduce(
+          afterBatCycle,
+          com.example.service.MicrophoneStateController.MicControlEvent.NetworkLost,
+        ).first,
+        com.example.service.MicrophoneStateController.MicControlEvent.NetworkRestored,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, afterNetEffect)
+    assertFalse(afterNetCycle.userVisibleMicOn)
+
+    // 13. Stale stop sequence rejected while notification STOP (-1L) always honored
+    assertFalse(com.example.service.JarvisForegroundService.shouldHonorStopSequence(stopSeq = 1L, latestStartSeq = 3L))
+    assertTrue(com.example.service.JarvisForegroundService.shouldHonorStopSequence(stopSeq = -1L, latestStartSeq = 3L))
+    assertTrue(com.example.service.JarvisForegroundService.shouldHonorStopSequence(stopSeq = 3L, latestStartSeq = 3L))
+  }
+
+  @Test
+  fun geminiVoiceProviderDefaultsAndHelpersStayConsistentAcrossBengaliAndEnglish() {
+    val defaultUi = com.example.model.ShowroomUiState()
+    assertEquals(com.example.model.VoiceGender.FEMALE, defaultUi.voiceGender)
+    assertEquals(com.example.model.VoiceProviderKind.GEMINI_AI_VOICE, defaultUi.voiceSystem.providerKind)
+    assertEquals(com.example.model.DEFAULT_GEMINI_FEMALE_VOICE_NAME, defaultUi.voiceSystem.geminiVoiceName)
+    assertTrue(defaultUi.voiceSystem.isActiveVoiceUsable(com.example.model.VoiceGender.FEMALE))
+    assertFalse(defaultUi.voiceSystem.allowSilentFallback)
+
+    // Male custom 101.mp3 sample profile remains preserved
+    assertEquals(
+      com.example.model.AUTHORIZED_MALE_SOURCE_CLIP,
+      defaultUi.voiceSystem.maleProfile.authorizedSourceClipName,
+    )
+
+    // Exact same voice identity returned regardless of language tag
+    val voiceBn = com.example.voice.GeminiAiVoiceProvider.resolveVoiceName(
+      com.example.model.VoiceGender.FEMALE,
+      defaultUi.voiceSystem.geminiVoiceName,
+      defaultUi.voiceSystem.geminiMaleVoiceName,
+    )
+    val voiceEn = com.example.voice.GeminiAiVoiceProvider.resolveVoiceName(
+      com.example.model.VoiceGender.FEMALE,
+      "Aoede",
+      "Charon",
+    )
+    assertEquals("Aoede", voiceBn)
+    assertEquals(voiceBn, voiceEn)
+    assertEquals("bn-BD", com.example.voice.GeminiAiVoiceProvider.normalizeTtsLanguageCode("bn-BD"))
+    assertEquals("bn-IN", com.example.voice.GeminiAiVoiceProvider.normalizeTtsLanguageCode("bn-IN"))
+    assertEquals("en-US", com.example.voice.GeminiAiVoiceProvider.normalizeTtsLanguageCode("en-GB"))
+
+    // WAV wrapping builds valid 44-byte RIFF/WAVE header for raw 24kHz mono 16-bit PCM
+    val pcm = ByteArray(480) { (it % 120).toByte() }
+    val wav = com.example.voice.GeminiAiVoiceProvider.wrapPcm16MonoAsWav(pcm, sampleRateHz = 24_000)
+    assertEquals(44 + pcm.size, wav.size)
+    assertTrue(com.example.voice.GeminiAiVoiceProvider.isRiffWave(wav))
+    val bb = java.nio.ByteBuffer.wrap(wav).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    assertEquals(1, bb.getShort(20).toInt()) // PCM format
+    assertEquals(1, bb.getShort(22).toInt()) // Mono
+    assertEquals(24_000, bb.getInt(24)) // Sample rate
+    assertEquals(16, bb.getShort(34).toInt()) // Bits per sample
+    assertEquals(pcm.size, bb.getInt(40)) // Data chunk size
+    // Already-wrapped WAV passes through unchanged
+    assertEquals(wav.size, com.example.voice.GeminiAiVoiceProvider.wrapPcm16MonoAsWav(wav).size)
+    assertEquals(24_000, com.example.voice.GeminiAiVoiceProvider.parseSampleRateFromMime("audio/L16;codec=pcm;rate=24000"))
+    assertEquals(16_000, com.example.voice.GeminiAiVoiceProvider.parseSampleRateFromMime("audio/pcm;rate=16000"))
+
+    // Markdown symbols stripped cleanly from TTS prompt
+    val prompt = com.example.voice.GeminiAiVoiceProvider.buildPromptForEmotion(
+      text = "## বাংলাদেশের ইতিহাস\n- **১৯৭১** সালে স্বাধীনতা লাভ করে।",
+      emotion = com.example.model.EmotionalSpeechStyle.WARM,
+      languageTag = "bn-BD",
+    )
+    assertFalse("**" in prompt)
+    assertFalse("## " in prompt)
+    assertTrue("১৯৭১ সালে স্বাধীনতা লাভ করে।" in prompt)
+    assertTrue("[warm]" in prompt)
+
+    // Honest error classification without Android system TTS fallback
+    val (netCode, netMsg, netTransient) = com.example.voice.GeminiAiVoiceProvider.classifyTtsError(
+      java.net.UnknownHostException("no host"),
+      preferBengali = true,
+    )
+    assertEquals("OFFLINE", netCode)
+    assertTrue(netTransient)
+    assertTrue("Default Android ভয়েস" in netMsg)
+
+    val (authCode, _, authTransient) = com.example.voice.GeminiAiVoiceProvider.classifyTtsError(
+      RuntimeException("HTTP 403 App Check token rejected"),
+      preferBengali = true,
+    )
+    assertEquals("APP_CHECK_OR_AUTH", authCode)
+    assertFalse(authTransient)
+
+    val (emptyCode, _, _) = com.example.voice.GeminiAiVoiceProvider.classifyTtsError(
+      IllegalStateException("EMPTY_AUDIO_RESPONSE"),
+      preferBengali = false,
+    )
+    assertEquals("EMPTY_AUDIO", emptyCode)
+  }
+
+  @Test
+  fun bengaliEnglishMixedStoryReligiousAndQuestionPromptsRouteToAiBrainNotPhoneCommands() {
+    val telemetry = com.example.telemetry.LiveDeviceTelemetry(batteryAvailable = true, batteryPercent = 72)
+    val shouldRouteToGemini =
+      listOf(
+        "বাংলাদেশের ইতিহাস কী?",
+        "বাংলাদেশ সম্পর্কে বিস্তারিত বলো।",
+        "আমাকে একটি গল্প শোনাও।",
+        "একটি শিক্ষণীয় গল্প বলো।",
+        "আমাকে একটি সূরা শোনাও।",
+        "বিজ্ঞানের একটি বিষয় বুঝিয়ে বলো।",
+        "What is artificial intelligence?",
+        "Explain this topic in Bengali.",
+      )
+    shouldRouteToGemini.forEach { query ->
+      val decision = com.example.ai.OfflineCommandProcessor.tryHandle(query, telemetry)
+      assertFalse("Expected AI Brain routing for: $query", decision.handledLocally)
+      assertTrue("Expected zero phone actions for: $query", decision.actions.isEmpty())
+    }
+
+    // Explicit YouTube Surah command must STILL execute as a YouTube search
+    val ytDecision = com.example.ai.OfflineCommandProcessor.tryHandle("ইউটিউবে সূরা ইয়াসিন শোনাও", telemetry)
+    assertTrue(ytDecision.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_YOUTUBE_SEARCH, ytDecision.actions.first().type)
+
+    // Long Bengali story splits cleanly on sentence boundaries without dropping words
+    val sentence = "এক গ্রামে একজন সৎ ও পরিশ্রমী কৃষক থাকতেন যিনি প্রতিদিন সবার উপকার করতেন।"
+    val longStory = (1..14).joinToString(" ") { sentence }
+    val chunks = com.example.audio.JarvisSpeechEngine.splitIntoSpeechChunks(longStory, maxLen = 420)
+    assertTrue("Expected multiple chunks for long story", chunks.size >= 3)
+    chunks.forEach { chunk ->
+      assertTrue(chunk.length <= 420)
+      assertTrue(chunk.endsWith("।"))
+    }
+    assertEquals(longStory.replace(Regex("\\s+"), " ").trim(), chunks.joinToString(" ").replace(Regex("\\s+"), " ").trim())
+  }
+
+  @Test
+  fun dynamicAppDiscoveryHandlesBengaliEnglishPronunciationPossessiveAndAmbiguousMatching() {
+    val installedApps =
+      listOf(
+        com.example.nativecontrol.InstalledAppEntry("YouTube", "com.google.android.youtube"),
+        com.example.nativecontrol.InstalledAppEntry("ChatGPT", "com.openai.chatgpt"),
+        com.example.nativecontrol.InstalledAppEntry("Gemini", "com.google.android.apps.bard"),
+        com.example.nativecontrol.InstalledAppEntry("VidMate", "com.nemo.vidmate"),
+        com.example.nativecontrol.InstalledAppEntry("Telegram", "org.telegram.messenger"),
+        com.example.nativecontrol.InstalledAppEntry("Camera", "com.android.camera2"),
+        com.example.nativecontrol.InstalledAppEntry("Custom Notes", "io.example.customnotes"),
+        com.example.nativecontrol.InstalledAppEntry("Note Pro", "io.example.notepro"),
+        com.example.nativecontrol.InstalledAppEntry("Note Lite", "io.example.notelite"),
+      )
+
+    // Pronunciation variants, hyphenated locatives, possessive prefixes & package names
+    assertEquals("com.google.android.youtube", com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("ইয়ুটিউব", installedApps))
+    assertEquals("com.google.android.youtube", com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("YouTube-এ", installedApps))
+    assertEquals("com.openai.chatgpt", com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("চ্যাট জি পি টি", installedApps))
+    assertEquals("com.google.android.apps.bard", com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("জেমেনি", installedApps))
+    assertEquals("com.nemo.vidmate", com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("ভীডমেট", installedApps))
+    assertEquals("org.telegram.messenger", com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("টেলিগ্র্যাম", installedApps))
+    assertEquals("com.android.camera2", com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("আমার ফোনের Camera", installedApps))
+    assertEquals("io.example.customnotes", com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("io.example.customnotes", installedApps))
+    assertEquals("com.nemo.vidmate", com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("vidmet", installedApps))
+
+    // Ambiguous query must return Ambiguous (never launch an unrelated substitute)
+    val ambiguous = com.example.nativecontrol.InstalledAppRegistry.matchApp("Note", installedApps)
+    assertTrue("Expected Ambiguous match for 'Note'", ambiguous is com.example.nativecontrol.AppMatchResult.Ambiguous)
+    assertTrue((ambiguous as com.example.nativecontrol.AppMatchResult.Ambiguous).candidates.size >= 2)
+    assertEquals(null, com.example.nativecontrol.NativeAndroidController.matchInstalledAppPackage("Note", installedApps))
+
+    // Non-existent app must return NotFound (never open an unrelated substitute)
+    val missing = com.example.nativecontrol.InstalledAppRegistry.matchApp("NonExistentGalaxyApp999", installedApps)
+    assertTrue(missing is com.example.nativecontrol.AppMatchResult.NotFound)
+  }
+
+  @Test
+  fun youtubeSearchCommandsMultiStepContextQuickSettingsAndSafetyGuardsWork() {
+    val telemetry = com.example.telemetry.LiveDeviceTelemetry(batteryAvailable = true, batteryPercent = 80)
+
+    // 1. Hyphenated YouTube search command extracts clean Bengali query
+    val ytBn = com.example.ai.OfflineCommandProcessor.tryHandle("YouTube-এ বাংলা নাশিদ সার্চ করো।", telemetry)
+    assertTrue(ytBn.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_YOUTUBE_SEARCH, ytBn.actions.first().type)
+    assertEquals("বাংলা নাশিদ", ytBn.actions.first().queryOrCode)
+    assertEquals("com.google.android.youtube", ytBn.updatedContext.lastLaunchedPackage)
+
+    // 2. App launches with Bengali/English/possessive phrases
+    val camLaunch = com.example.ai.OfflineCommandProcessor.tryHandle("আমার ফোনের Camera খোলো।", telemetry)
+    assertTrue(camLaunch.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_APP, camLaunch.actions.first().type)
+    assertEquals("camera", camLaunch.actions.first().target.lowercase())
+
+    val gptLaunch = com.example.ai.OfflineCommandProcessor.tryHandle("ChatGPT চালু করো।", telemetry)
+    assertTrue(gptLaunch.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_APP, gptLaunch.actions.first().type)
+    assertEquals("ChatGPT", gptLaunch.actions.first().target)
+
+    val gemLaunch = com.example.ai.OfflineCommandProcessor.tryHandle("Gemini ওপেন করো।", telemetry)
+    assertTrue(gemLaunch.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_APP, gemLaunch.actions.first().type)
+    assertEquals("Gemini", gemLaunch.actions.first().target)
+
+    val vidLaunch = com.example.ai.OfflineCommandProcessor.tryHandle("VidMate খোলো।", telemetry)
+    assertTrue(vidLaunch.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_APP, vidLaunch.actions.first().type)
+    assertEquals("VidMate", vidLaunch.actions.first().target)
+
+    // 3. Multi-step universal app context: Telegram -> go to compose -> type text (NEVER auto-send!)
+    val step1 = com.example.ai.OfflineCommandProcessor.tryHandle("Telegram খোলো।", telemetry)
+    assertTrue(step1.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_APP, step1.actions.first().type)
+    assertEquals("telegram", step1.updatedContext.lastApp)
+
+    val step2 = com.example.ai.OfflineCommandProcessor.tryHandle("একজনকে মেসেজ লেখার জায়গায় যাও।", telemetry, context = step1.updatedContext)
+    assertTrue(step2.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_IN_APP_CONTROL, step2.actions.first().type)
+    assertEquals("message_field", step2.actions.first().target)
+    assertEquals("telegram", step2.updatedContext.lastApp)
+
+    val step3 = com.example.ai.OfflineCommandProcessor.tryHandle("এই কথাটা লেখো আসসালামু আলাইকুম", telemetry, context = step2.updatedContext)
+    assertTrue(step3.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_INPUT_TEXT, step3.actions.first().type)
+    assertEquals("আসসালামু আলাইকুম", step3.actions.first().queryOrCode)
+
+    // 4. Quick Settings, Back, Home, Recents & Tab selection
+    val qs = com.example.ai.OfflineCommandProcessor.tryHandle("কুইক সেটিংস খোলো", telemetry)
+    assertTrue(qs.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_QUICK_SETTINGS, qs.actions.first().type)
+
+    val tabCmd = com.example.ai.OfflineCommandProcessor.tryHandle("switch to Shorts tab", telemetry)
+    assertTrue(tabCmd.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_CLICK_UI, tabCmd.actions.first().type)
+    assertEquals("Shorts", tabCmd.actions.first().target)
+
+    // 5. Financial / purchase / delete commands MUST refuse auto-execution
+    val payCmd = com.example.ai.OfflineCommandProcessor.tryHandle("বিকাশ থেকে টাকা পাঠাও ১০০০", telemetry)
+    assertTrue(payCmd.handledLocally)
+    assertTrue(payCmd.actions.isEmpty())
+    assertTrue(payCmd.needsClarification)
+
+    val buyCmd = com.example.ai.OfflineCommandProcessor.tryHandle("buy now this phone", telemetry)
+    assertTrue(buyCmd.handledLocally)
+    assertTrue(buyCmd.actions.isEmpty())
+
+    // 6. Verified text & irreversible action guards
+    assertTrue(com.example.service.JarvisAccessibilityService.verifyEnteredTextMatches("বাংলা নাশিদ", "বাংলা নাশিদ"))
+    assertTrue(com.example.service.JarvisAccessibilityService.verifyEnteredTextMatches("Bangla Nasheed", "  bangla   nasheed  "))
+    assertFalse(com.example.service.JarvisAccessibilityService.verifyEnteredTextMatches("বাংলা নাশিদ", ""))
+    assertFalse(com.example.service.JarvisAccessibilityService.verifyEnteredTextMatches("বাংলা নাশিদ", "অন্য কিছু"))
+
+    assertTrue(com.example.service.JarvisAccessibilityService.isIrreversibleSensitiveActionLabel("Send"))
+    assertTrue(com.example.service.JarvisAccessibilityService.isIrreversibleSensitiveActionLabel("Pay Now"))
+    assertTrue(com.example.service.JarvisAccessibilityService.isIrreversibleSensitiveActionLabel("মুছে ফেলুন"))
+    assertFalse(com.example.service.JarvisAccessibilityService.isIrreversibleSensitiveActionLabel("Like"))
+    assertFalse(com.example.service.JarvisAccessibilityService.isIrreversibleSensitiveActionLabel("Search"))
+  }
+
+  @Test
+  fun verifiedYouTubeSearchOutcomeEnforcesStrictVerificationAndNoBrowserFallback() {
+    val q = "বাংলা নাশিদ"
+
+    // 1. YouTube not installed -> honest failure, zero browser substitution
+    val missingYt =
+      com.example.nativecontrol.NativeAndroidController.resolveYouTubeSearchOutcome(
+        query = q,
+        isYouTubeInstalled = false,
+        isAccessibilityEnabled = true,
+        launchSucceeded = false,
+        searchResult = null,
+      )
+    assertFalse(missingYt.succeeded)
+    assertTrue("not installed" in missingYt.message.lowercase())
+
+    // 2. Accessibility disabled -> honest failure with clear enable instruction
+    val noA11y =
+      com.example.nativecontrol.NativeAndroidController.resolveYouTubeSearchOutcome(
+        query = q,
+        isYouTubeInstalled = true,
+        isAccessibilityEnabled = false,
+        launchSucceeded = true,
+        searchResult = null,
+      )
+    assertFalse(noA11y.succeeded)
+    assertEquals("ACCESSIBILITY", noA11y.missingPermissionHint)
+    assertTrue("Accessibility" in noA11y.message)
+
+    // 3. Text verification failed -> MUST NOT report success
+    val verifyFail =
+      com.example.nativecontrol.NativeAndroidController.resolveYouTubeSearchOutcome(
+        query = q,
+        isYouTubeInstalled = true,
+        isAccessibilityEnabled = true,
+        launchSucceeded = true,
+        searchResult =
+          com.example.service.SearchExecutionResult(
+            succeeded = false,
+            foregroundPackage = "com.google.android.youtube",
+            stepReached = "VERIFY_TEXT",
+            enteredTextVerified = false,
+            searchSubmitted = false,
+            failureReason = com.example.service.SearchFailureReason.TEXT_VERIFICATION_FAILED,
+            detail = "Text mismatch",
+          ),
+      )
+    assertFalse(verifyFail.succeeded)
+    assertTrue("textVerified=false" in verifyFail.message)
+
+    // 4. Text verified but search NOT submitted -> MUST NOT report full success
+    val submitFail =
+      com.example.nativecontrol.NativeAndroidController.resolveYouTubeSearchOutcome(
+        query = q,
+        isYouTubeInstalled = true,
+        isAccessibilityEnabled = true,
+        launchSucceeded = true,
+        searchResult =
+          com.example.service.SearchExecutionResult(
+            succeeded = false,
+            foregroundPackage = "com.google.android.youtube",
+            stepReached = "SUBMIT_SEARCH",
+            enteredTextVerified = true,
+            searchSubmitted = false,
+            failureReason = com.example.service.SearchFailureReason.SEARCH_SUBMIT_FAILED,
+            detail = "Submit unavailable",
+          ),
+      )
+    assertFalse(submitFail.succeeded)
+    assertTrue("submitted=false" in submitFail.message)
+
+    // 5. Full verified success ONLY when enteredTextVerified && searchSubmitted && succeeded
+    val fullSuccess =
+      com.example.nativecontrol.NativeAndroidController.resolveYouTubeSearchOutcome(
+        query = q,
+        isYouTubeInstalled = true,
+        isAccessibilityEnabled = true,
+        launchSucceeded = true,
+        searchResult =
+          com.example.service.SearchExecutionResult(
+            succeeded = true,
+            foregroundPackage = "com.google.android.youtube",
+            stepReached = "SEARCH_VERIFIED_SUBMITTED",
+            typedText = q,
+            verifiedFieldText = q,
+            keyboardFocusRequested = true,
+            enteredTextVerified = true,
+            searchSubmitted = true,
+            detail = "Verified",
+          ),
+      )
+    assertTrue(fullSuccess.succeeded)
+    assertEquals("com.google.android.youtube", fullSuccess.launchedPackageName)
+  }
+
+  @Test
+  fun continuousMicPreservesOnPreferenceDuringSilenceProcessingAndTtsPlayback() {
+    var snap =
+      com.example.service.MicrophoneStateController.MicSnapshot(
+        userPreferenceOn = true,
+        serviceRunning = true,
+        hasInternet = true,
+        hasPermission = true,
+        hardwareCapturing = true,
+        listeningState = com.example.service.BackgroundListeningState.LISTENING_VAD,
+      )
+
+    // 1. Silence during healthy capture -> NO teardown, NO restart, stays ON
+    val (afterSilence, silenceEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        snap,
+        com.example.service.MicrophoneStateController.MicControlEvent.SilenceDetected,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, silenceEffect)
+    assertTrue(afterSilence.hardwareCapturing)
+    assertTrue(afterSilence.userPreferenceOn)
+    assertTrue(afterSilence.userVisibleMicOn)
+    assertEquals(com.example.service.BackgroundListeningState.LISTENING_VAD, afterSilence.listeningState)
+
+    // 2. Processing active (command/AI question running) -> ON preference & visible indicator stay ON
+    val processingSnap =
+      afterSilence.copy(
+        isProcessing = true,
+        uiState =
+          com.example.service.MicrophoneStateController.deriveUiState(
+            serviceRunning = true,
+            liveMicActive = false,
+            listeningState = com.example.service.BackgroundListeningState.LISTENING_VAD,
+            isProcessing = true,
+            isSpeaking = false,
+          ),
+        userVisibleMicOn =
+          com.example.service.MicrophoneStateController.deriveUserVisibleMicOn(
+            userPreferenceOn = true,
+            serviceRunning = true,
+            hasInternet = true,
+            lowBatteryPaused = false,
+            hasPermission = true,
+          ),
+      )
+    assertTrue(processingSnap.userPreferenceOn)
+    assertTrue(processingSnap.userVisibleMicOn)
+
+    // 3. TTS playback starts -> Echo Guard pauses mic, ON preference & visible indicator stay ON
+    val (ttsStart, ttsStartEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        processingSnap,
+        com.example.service.MicrophoneStateController.MicControlEvent.AssistantSpeakingChanged(true),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.PAUSE_FOR_ECHO_GUARD, ttsStartEffect)
+    assertTrue(ttsStart.userPreferenceOn)
+    assertTrue(ttsStart.userVisibleMicOn)
+    assertFalse(ttsStart.hardwareCapturing)
+
+    // 4. Silence event arriving while speaking must NOT trigger competing restart
+    val (silenceWhileSpeaking, silenceSpeakEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        ttsStart,
+        com.example.service.MicrophoneStateController.MicControlEvent.SilenceDetected,
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.NONE, silenceSpeakEffect)
+    assertTrue(silenceWhileSpeaking.userVisibleMicOn)
+
+    // 5. TTS playback finishes -> schedules controlled VAD resume, ON preference stays ON
+    val (ttsDone, ttsDoneEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        silenceWhileSpeaking,
+        com.example.service.MicrophoneStateController.MicControlEvent.AssistantSpeakingChanged(false),
+      )
+    assertEquals(
+      com.example.service.MicrophoneStateController.MicSideEffect.SCHEDULE_VAD_RESUME_AFTER_SPEECH,
+      ttsDoneEffect,
+    )
+    assertTrue(ttsDone.userPreferenceOn)
+    assertTrue(ttsDone.userVisibleMicOn)
+  }
+
+  @Test
+  fun freshVoiceSystemStateDefaultsToGeminiFemaleVoiceWithoutOverwritingCustomSlots() {
+    val fresh = com.example.model.VoiceSystemState()
+    val autoDefault = com.example.model.defaultAutomaticVoiceSystemState()
+    val freshUi = com.example.model.ShowroomUiState().voiceSystem
+
+    listOf(fresh, autoDefault, freshUi).forEach { vs ->
+      assertEquals(com.example.model.VoiceProviderKind.GEMINI_AI_VOICE, vs.providerKind)
+      assertEquals(com.example.model.DEFAULT_GEMINI_FEMALE_VOICE_NAME, vs.geminiVoiceName)
+      assertEquals("Aoede", vs.geminiVoiceName)
+      assertEquals(com.example.model.VoiceConnectionStatus.UNCONFIGURED, vs.connectionStatus)
+      assertFalse(vs.allowSilentFallback)
+      assertTrue(vs.isActiveVoiceUsable(com.example.model.VoiceGender.FEMALE))
+      // Custom Male 101.mp3 profile and Female upload slot stay preserved intact
+      assertEquals(com.example.model.AUTHORIZED_MALE_SOURCE_CLIP, vs.maleProfile.authorizedSourceClipName)
+      assertEquals("", vs.femaleProfile.authorizedSourceClipName)
+    }
+
+    // Silence must never restart healthy capture or compete with active recognition; only resume once after real handoff
+    assertFalse(com.example.service.JarvisForegroundService.shouldResumeAfterSilence(isHardwareCapturing = true, isRecognizing = false))
+    assertFalse(com.example.service.JarvisForegroundService.shouldResumeAfterSilence(isHardwareCapturing = false, isRecognizing = true))
+    assertFalse(com.example.service.JarvisForegroundService.shouldResumeAfterSilence(isHardwareCapturing = true, isRecognizing = true))
+    assertTrue(com.example.service.JarvisForegroundService.shouldResumeAfterSilence(isHardwareCapturing = false, isRecognizing = false))
   }
 }

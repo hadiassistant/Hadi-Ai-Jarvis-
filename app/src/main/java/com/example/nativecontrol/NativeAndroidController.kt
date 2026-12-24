@@ -23,6 +23,8 @@ import com.example.bridge.PhoneAutomationBridge
 import com.example.model.LiveSmsItem
 import com.example.model.ScreenSnapshotSummary
 import com.example.service.JarvisAccessibilityService
+import com.example.service.SearchExecutionResult
+import com.example.service.SearchFailureReason
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -272,23 +274,174 @@ class NativeAndroidController(
   }
 
   fun searchYouTubeOnDevice(query: String): NativeActionResult {
-    val pm = context.packageManager
-    val ytPkg = "com.google.android.youtube"
-    val appSearch =
-      Intent(Intent.ACTION_SEARCH).apply {
-        setPackage(ytPkg)
-        putExtra("query", query)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      }
-    if (appSearch.resolveActivity(pm) != null) {
-      return try {
-        context.startActivity(appSearch)
-        NativeActionResult(true, "Opened YouTube search for \"$query\" on your phone")
-      } catch (_: Throwable) {
-        openUrl("https://m.youtube.com/results?search_query=${Uri.encode(query)}", "YouTube search")
-      }
+    val cleanQuery = query.trim()
+    if (cleanQuery.isBlank()) {
+      return NativeActionResult(false, "Cannot search YouTube with an empty query.")
     }
-    return openUrl("https://m.youtube.com/results?search_query=${Uri.encode(query)}", "YouTube web search")
+    if (!isYouTubeInstalled()) {
+      return NativeActionResult(
+        succeeded = false,
+        message = "YouTube is not installed on this Android device. I will not open an unrelated app or browser substitute.",
+      )
+    }
+    val launchRes = launchApp("youtube")
+    if (!launchRes.succeeded) {
+      return NativeActionResult(
+        succeeded = false,
+        message = "Could not open the installed YouTube app: ${launchRes.message}",
+      )
+    }
+    if (!JarvisAccessibilityService.isEnabled(context)) {
+      copyToClipboard("JARVIS YouTube Search", cleanQuery)
+      return NativeActionResult(
+        succeeded = false,
+        message =
+          "Opened YouTube, but Accessibility Service is disabled so I cannot tap Search, type \"$cleanQuery\", verify the text, and submit Search inside YouTube. ${JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_EN} Copied \"$cleanQuery\" to clipboard.",
+        missingPermissionHint = "ACCESSIBILITY",
+        launchedAppLabel = "YouTube",
+        launchedPackageName = YOUTUBE_PACKAGE,
+      )
+    }
+    return NativeActionResult(
+      succeeded = false,
+      message =
+        "Opened YouTube for \"$cleanQuery\". Run the verified Accessibility search step to focus the search field, confirm text entry, and submit Search inside YouTube.",
+      launchedAppLabel = "YouTube",
+      launchedPackageName = YOUTUBE_PACKAGE,
+    )
+  }
+
+  /**
+   * Executes the exact 10-step YouTube search workflow inside the real installed YouTube app:
+   * 1) Verify YouTube is installed (never substitute browser search).
+   * 2) Open YouTube if not already foreground.
+   * 3) Require enabled Accessibility Service (never pretend enabled).
+   * 4) Wait until com.google.android.youtube is actually in foreground.
+   * 5) Detect visible Search button or search input field.
+   * 6) Open Search interface if needed.
+   * 7) Focus search input (requesting Android soft keyboard naturally).
+   * 8) Type requested text into the actual field.
+   * 9) Verify the requested text actually appears in the field.
+   * 10) Submit Search via ACTION_IME_ENTER or visible Search button & report honestly.
+   */
+  suspend fun executeVerifiedYouTubeSearch(query: String): NativeActionResult {
+    val cleanQuery = query.trim()
+    if (cleanQuery.isBlank()) {
+      return NativeActionResult(false, "Cannot search YouTube with an empty query.")
+    }
+    if (!isYouTubeInstalled()) {
+      return resolveYouTubeSearchOutcome(
+        query = cleanQuery,
+        isYouTubeInstalled = false,
+        isAccessibilityEnabled = JarvisAccessibilityService.isEnabled(context),
+        launchSucceeded = false,
+        searchResult = null,
+      )
+    }
+
+    val alreadyForeground =
+      getCurrentForegroundPackage().equals(YOUTUBE_PACKAGE, ignoreCase = true)
+    val launchSucceeded =
+      if (alreadyForeground) {
+        true
+      } else {
+        launchApp("youtube").succeeded
+      }
+
+    if (!launchSucceeded) {
+      return resolveYouTubeSearchOutcome(
+        query = cleanQuery,
+        isYouTubeInstalled = true,
+        isAccessibilityEnabled = JarvisAccessibilityService.isEnabled(context),
+        launchSucceeded = false,
+        searchResult = null,
+      )
+    }
+
+    val a11yEnabled = JarvisAccessibilityService.isEnabled(context)
+    if (!a11yEnabled) {
+      copyToClipboard("JARVIS YouTube Search", cleanQuery)
+      return resolveYouTubeSearchOutcome(
+        query = cleanQuery,
+        isYouTubeInstalled = true,
+        isAccessibilityEnabled = false,
+        launchSucceeded = true,
+        searchResult = null,
+      )
+    }
+
+    val searchResult =
+      JarvisAccessibilityService.performVerifiedSearch(
+        query = cleanQuery,
+        expectedPackage = YOUTUBE_PACKAGE,
+        submitSearch = true,
+        maxWaitMs = 4_800L,
+      )
+    if (!searchResult.succeeded) {
+      copyToClipboard("JARVIS YouTube Search", cleanQuery)
+    }
+    return resolveYouTubeSearchOutcome(
+      query = cleanQuery,
+      isYouTubeInstalled = true,
+      isAccessibilityEnabled = true,
+      launchSucceeded = true,
+      searchResult = searchResult,
+    )
+  }
+
+  suspend fun executeVerifiedInAppSearch(
+    query: String,
+    expectedPackage: String = "",
+    submitSearch: Boolean = true,
+  ): NativeActionResult {
+    val cleanQuery = query.trim()
+    if (cleanQuery.isBlank()) {
+      return NativeActionResult(false, "Cannot search with empty text.")
+    }
+    if (JarvisAccessibilityService.isForegroundPackageProtected()) {
+      return NativeActionResult(false, "Blocked on protected banking/payment/authentication screen for security.")
+    }
+    if (!JarvisAccessibilityService.isEnabled(context)) {
+      copyToClipboard("JARVIS Search", cleanQuery)
+      return NativeActionResult(
+        succeeded = false,
+        message =
+          "Accessibility Service is disabled. ${JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_EN} Copied \"$cleanQuery\" to clipboard.",
+        missingPermissionHint = "ACCESSIBILITY",
+      )
+    }
+    val res =
+      JarvisAccessibilityService.performVerifiedSearch(
+        query = cleanQuery,
+        expectedPackage = expectedPackage,
+        submitSearch = submitSearch,
+        maxWaitMs = 2_600L,
+      )
+    if (!res.succeeded) {
+      copyToClipboard("JARVIS Search", cleanQuery)
+      return NativeActionResult(
+        succeeded = false,
+        message = "${res.detail} Copied \"$cleanQuery\" to clipboard.",
+        missingPermissionHint =
+          if (res.failureReason == SearchFailureReason.ACCESSIBILITY_DISABLED) "ACCESSIBILITY" else null,
+      )
+    }
+    return NativeActionResult(
+      succeeded = true,
+      message = res.detail,
+      launchedPackageName = res.foregroundPackage.ifBlank { null },
+    )
+  }
+
+  private fun isYouTubeInstalled(): Boolean {
+    val pm = context.packageManager
+    if (pm.getLaunchIntentForPackage(YOUTUBE_PACKAGE) != null) return true
+    val matched = appRegistry.findBestMatch("youtube")
+    return when (matched) {
+      is AppMatchResult.ExactMatch -> matched.app.packageName.equals(YOUTUBE_PACKAGE, ignoreCase = true)
+      is AppMatchResult.SingleBestMatch -> matched.app.packageName.equals(YOUTUBE_PACKAGE, ignoreCase = true)
+      else -> false
+    }
   }
 
   fun openUrl(url: String, label: String = "URL"): NativeActionResult {
@@ -586,7 +739,20 @@ class NativeAndroidController(
     }
     return NativeActionResult(
       succeeded = false,
-      message = "Enable Accessibility Service to pull down notifications automatically.",
+      message =
+        "Accessibility Service is required to pull down notifications. ${JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_EN}",
+      missingPermissionHint = "ACCESSIBILITY",
+    )
+  }
+
+  fun openQuickSettings(): NativeActionResult {
+    if (JarvisAccessibilityService.openQuickSettings()) {
+      return NativeActionResult(true, "Opened Android Quick Settings panel")
+    }
+    return NativeActionResult(
+      succeeded = false,
+      message =
+        "Accessibility Service is required to open Quick Settings. ${JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_EN}",
       missingPermissionHint = "ACCESSIBILITY",
     )
   }
@@ -998,9 +1164,72 @@ class NativeAndroidController(
   }
 
   companion object {
+    const val YOUTUBE_PACKAGE = "com.google.android.youtube"
     const val PROTECTED_STATE_FILENAME = "jarvis_persisted_state.json"
     const val TERMUX_RUN_COMMAND_ACTION = "com.termux.RUN_COMMAND"
     const val TERMUX_RUN_COMMAND_PERMISSION = "com.termux.permission.RUN_COMMAND"
+
+    /**
+     * Pure deterministic outcome builder for the mandatory verified YouTube search workflow.
+     * Guarantees we never report success unless text entry AND search submission were both verified,
+     * and never substitute an unrelated browser search.
+     */
+    fun resolveYouTubeSearchOutcome(
+      query: String,
+      isYouTubeInstalled: Boolean,
+      isAccessibilityEnabled: Boolean,
+      launchSucceeded: Boolean,
+      searchResult: SearchExecutionResult?,
+    ): NativeActionResult {
+      val cleanQuery = query.trim()
+      if (!isYouTubeInstalled) {
+        return NativeActionResult(
+          succeeded = false,
+          message = "YouTube ($YOUTUBE_PACKAGE) is not installed on this device. I will not open a browser or unrelated substitute.",
+        )
+      }
+      if (!launchSucceeded) {
+        return NativeActionResult(
+          succeeded = false,
+          message = "Failed to launch the installed YouTube app for \"$cleanQuery\".",
+        )
+      }
+      if (!isAccessibilityEnabled) {
+        return NativeActionResult(
+          succeeded = false,
+          message =
+            "Opened YouTube, but Accessibility Service is disabled so I cannot open Search, focus the keyboard, verify \"$cleanQuery\", and submit Search. ${JarvisAccessibilityService.ACCESSIBILITY_ENABLE_INSTRUCTIONS_EN} Copied \"$cleanQuery\" to clipboard.",
+          missingPermissionHint = "ACCESSIBILITY",
+          launchedAppLabel = "YouTube",
+          launchedPackageName = YOUTUBE_PACKAGE,
+        )
+      }
+      if (searchResult == null) {
+        return NativeActionResult(
+          succeeded = false,
+          message = "Opened YouTube, but search automation did not return a verification result.",
+          launchedAppLabel = "YouTube",
+          launchedPackageName = YOUTUBE_PACKAGE,
+        )
+      }
+      if (searchResult.succeeded && searchResult.enteredTextVerified && searchResult.searchSubmitted) {
+        return NativeActionResult(
+          succeeded = true,
+          message = "Verified YouTube search for \"$cleanQuery\" inside $YOUTUBE_PACKAGE (keyboard focused, text verified, search submitted).",
+          launchedAppLabel = "YouTube",
+          launchedPackageName = YOUTUBE_PACKAGE,
+        )
+      }
+      return NativeActionResult(
+        succeeded = false,
+        message =
+          "${searchResult.detail} (step=${searchResult.stepReached}, textVerified=${searchResult.enteredTextVerified}, submitted=${searchResult.searchSubmitted}). Copied \"$cleanQuery\" to clipboard.",
+        missingPermissionHint =
+          if (searchResult.failureReason == SearchFailureReason.ACCESSIBILITY_DISABLED) "ACCESSIBILITY" else null,
+        launchedAppLabel = "YouTube",
+        launchedPackageName = YOUTUBE_PACKAGE,
+      )
+    }
 
     fun normalizeAppQuery(raw: String): String = InstalledAppRegistry.normalizeQuery(raw)
 

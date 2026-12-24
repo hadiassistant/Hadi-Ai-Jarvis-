@@ -103,7 +103,7 @@ class ExampleRobolectricTest {
     assertEquals(StoreEncryptionStatus.CORRUPTED_RECOVERED, store.lastStoreStatus)
     assertTrue("Corrupt file should be moved to backup", backupFile.exists())
     assertFalse("Corrupt active file should be removed", stateFile.exists())
-    assertEquals(VoiceGender.MALE, loaded.voiceGender)
+    assertEquals(VoiceGender.FEMALE, loaded.voiceGender)
 
     val (afterRecovery, _) = JarvisStateStore.inspectEncryptionStatus(context)
     assertEquals(StoreEncryptionStatus.CORRUPTED_RECOVERED, afterRecovery)
@@ -340,5 +340,446 @@ class ExampleRobolectricTest {
       controller.destroy()
       com.example.service.JarvisForegroundService.stop(app)
     }
+  }
+
+  @Test
+  fun `foreground service enforces binary ON OFF battery 5 percent rule screen off and notification stop`() {
+    val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+    val shadowApp = org.robolectric.Shadows.shadowOf(app)
+    shadowApp.grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    val controller = org.robolectric.Robolectric.buildService(com.example.service.JarvisForegroundService::class.java)
+    val service = controller.create().get()
+    val prefs = app.getSharedPreferences(com.example.service.JarvisBootReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+    val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+    val activeNet = cm.activeNetwork
+    val shadowCaps = org.robolectric.Shadows.shadowOf(cm.getNetworkCapabilities(activeNet))
+    shadowCaps.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    shadowCaps.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+
+    try {
+      // 1. One ON tap with validated internet -> userVisibleMicOn is strictly true
+      val startIntent =
+        android.content.Intent(app, com.example.service.JarvisForegroundService::class.java).apply {
+          putExtra(com.example.service.JarvisForegroundService.EXTRA_LANGUAGE_MODE, com.example.model.SpeechLanguageMode.BENGALI.name)
+          putExtra(com.example.service.JarvisForegroundService.EXTRA_OPERATING_MODE, com.example.service.ListeningOperatingMode.WAKE_WORD.name)
+        }
+      service.onStartCommand(startIntent, 0, 1)
+      assertTrue(com.example.service.JarvisForegroundService.isRunning.value)
+      assertTrue(com.example.service.JarvisForegroundService.hasInternet.value)
+      assertTrue(com.example.service.JarvisForegroundService.userMicPreferenceOn.value)
+      assertTrue(com.example.service.JarvisForegroundService.userVisibleMicOn.value)
+
+      // 11. Backgrounding (onTaskRemoved) & simulated screen-off memory trim keep binary ON
+      service.onTaskRemoved(android.content.Intent(app, MainActivity::class.java))
+      service.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+      assertTrue(com.example.service.JarvisForegroundService.isRunning.value)
+      assertTrue(com.example.service.JarvisForegroundService.userVisibleMicOn.value)
+
+      // 9. Battery drops to 5% -> pauses cleanly, displays OFF, preserves user preference
+      service.handleBatteryLevelChanged(5)
+      assertEquals(5, com.example.service.JarvisForegroundService.batteryPercent.value)
+      assertTrue(com.example.service.JarvisForegroundService.isLowBatteryPaused.value)
+      assertEquals(
+        com.example.service.BackgroundListeningState.PAUSED_LOW_BATTERY,
+        com.example.service.JarvisForegroundService.listeningState.value,
+      )
+      assertFalse(com.example.service.JarvisForegroundService.liveMicActive.value)
+      assertFalse(com.example.service.JarvisForegroundService.userVisibleMicOn.value)
+      assertTrue(com.example.service.JarvisForegroundService.userMicPreferenceOn.value)
+      assertTrue(prefs.getBoolean(com.example.service.JarvisBootReceiver.KEY_BG_SERVICE_ENABLED, false))
+
+      // Duplicate battery update at 4% keeps paused cleanly without toggling ON
+      service.handleBatteryLevelChanged(4)
+      assertTrue(com.example.service.JarvisForegroundService.isLowBatteryPaused.value)
+      assertFalse(com.example.service.JarvisForegroundService.userVisibleMicOn.value)
+
+      // Network reconnect while battery <= 5% must NOT resume microphone
+      service.handleNetworkConnectivityChanged(true)
+      assertTrue(com.example.service.JarvisForegroundService.isLowBatteryPaused.value)
+      assertFalse(com.example.service.JarvisForegroundService.userVisibleMicOn.value)
+
+      // 10. Battery recovers to 6% while internet available & user ON -> resumes cleanly
+      service.handleBatteryLevelChanged(6)
+      assertFalse(com.example.service.JarvisForegroundService.isLowBatteryPaused.value)
+      assertTrue(com.example.service.JarvisForegroundService.userVisibleMicOn.value)
+      assertTrue(
+        com.example.service.JarvisForegroundService.listeningState.value !=
+          com.example.service.BackgroundListeningState.PAUSED_LOW_BATTERY
+      )
+
+      // Notification ACTION_STOP shares the exact same manual OFF path
+      service.onStartCommand(
+        android.content.Intent(app, com.example.service.JarvisForegroundService::class.java).apply {
+          action = com.example.service.JarvisForegroundService.ACTION_STOP
+        },
+        0,
+        2,
+      )
+      assertFalse(com.example.service.JarvisForegroundService.isRunning.value)
+      assertFalse(com.example.service.JarvisForegroundService.userMicPreferenceOn.value)
+      assertFalse(com.example.service.JarvisForegroundService.userVisibleMicOn.value)
+      assertFalse(com.example.service.JarvisForegroundService.isLowBatteryPaused.value)
+      assertFalse(prefs.getBoolean(com.example.service.JarvisBootReceiver.KEY_BG_SERVICE_ENABLED, true))
+
+      // Subsequent battery recovery & internet reconnect after manual OFF must stay OFF
+      service.handleBatteryLevelChanged(3)
+      service.handleBatteryLevelChanged(40)
+      service.handleNetworkConnectivityChanged(false)
+      service.handleNetworkConnectivityChanged(true)
+      assertFalse(com.example.service.JarvisForegroundService.isRunning.value)
+      assertFalse(com.example.service.JarvisForegroundService.userVisibleMicOn.value)
+      assertFalse(com.example.service.JarvisForegroundService.userMicPreferenceOn.value)
+    } finally {
+      controller.destroy()
+      com.example.service.JarvisForegroundService.stop(app)
+    }
+  }
+
+  @Test
+  fun `speech engine neural handler delegates cleanly and returns false when unconfigured without system tts fallback`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val engine = com.example.audio.JarvisSpeechEngine(context)
+
+    // Unconfigured handler honestly returns false (no Android Default TTS fallback)
+    var unconfiguredStatus = ""
+    val unconfiguredOk =
+      engine.speak(
+        text = "পরীক্ষা",
+        gender = VoiceGender.FEMALE,
+        languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+        onStatus = { unconfiguredStatus = it },
+      )
+    assertFalse(unconfiguredOk)
+    assertTrue("System TTS" in unconfiguredStatus)
+
+    // Once wired to neural handler, speak() and speakWithProfile() genuinely dispatch
+    var dispatchedText = ""
+    var dispatchedGender: VoiceGender? = null
+    var stopCount = 0
+    engine.setNeuralSpeechHandler(
+      isReady = true,
+      onStop = { stopCount++ },
+    ) { text, gender, _, _, _, _, onStatus ->
+      dispatchedText = text
+      dispatchedGender = gender
+      onStatus("Gemini AI Female Voice (Aoede)")
+      true
+    }
+
+    val ok1 = engine.speak("বাংলাদেশ একটি সুন্দর দেশ।", VoiceGender.FEMALE, com.example.model.SpeechLanguageMode.BENGALI) {}
+    assertTrue(ok1)
+    assertEquals("বাংলাদেশ একটি সুন্দর দেশ।", dispatchedText)
+    assertEquals(VoiceGender.FEMALE, dispatchedGender)
+
+    val ok2 =
+      engine.speakWithProfile(
+        text = "Artificial intelligence helps people learn faster.",
+        profile = defaultFemaleVoiceProfile(),
+        emotion = com.example.model.EmotionalSpeechStyle.WARM,
+        languageMode = com.example.model.SpeechLanguageMode.ENGLISH,
+        onStatus = {},
+      )
+    assertTrue(ok2)
+    assertEquals("Artificial intelligence helps people learn faster.", dispatchedText)
+
+    engine.stopSpeaking()
+    assertEquals(1, stopCount)
+  }
+
+  @Test
+  fun `voice coordinator routes gemini female voice consistently offline check refuses fallback and interrupt resets speaking state`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val engine = com.example.audio.JarvisSpeechEngine(context)
+    var vs = com.example.model.VoiceSystemState(providerKind = VoiceProviderKind.GEMINI_AI_VOICE, geminiVoiceName = "Aoede")
+    var isOnline = false
+    val speakingEvents = mutableListOf<Boolean>()
+    val capturedVoices = mutableListOf<String>()
+
+    val fakeGeminiProvider =
+      com.example.voice.GeminiAiVoiceProvider(
+        context = context,
+        femaleVoiceNameProvider = { vs.geminiVoiceName },
+        maleVoiceNameProvider = { vs.geminiMaleVoiceName },
+        onSpeakingChanged = { speakingEvents.add(it) },
+        synthesizerOverride = { _, voiceName, _ ->
+          capturedVoices.add(voiceName)
+          com.example.voice.SynthesizedAudioClip(
+            audioBytes = ByteArray(100) { 1 },
+            mimeType = "audio/L16;rate=24000",
+          )
+        },
+      )
+
+    val coordinator =
+      com.example.voice.VoiceSystemCoordinator(
+        context = context,
+        speechEngine = engine,
+        initialStateProvider = { vs },
+        onVoiceStateChanged = { vs = it },
+        onStatusNote = {},
+        onSpeakingChanged = { speakingEvents.add(it) },
+        geminiProviderOverride = fakeGeminiProvider,
+        hasInternetOverride = { isOnline },
+      )
+
+    assertFalse(coordinator.allowSilentFallback)
+    assertEquals(VoiceProviderKind.GEMINI_AI_VOICE, coordinator.activeProviderKind)
+    assertEquals("Aoede", coordinator.activeVoiceId)
+
+    // Offline must return OFFLINE with NO silent fallback to Android TTS
+    val (_, offlineOutcome) =
+      kotlinx.coroutines.runBlocking {
+        coordinator.speakWithLockedIdentity(
+          rawReply = "বাংলাদেশের ইতিহাস অনেক সমৃদ্ধ।",
+          userText = "বাংলাদেশের ইতিহাস কী?",
+          gender = VoiceGender.FEMALE,
+          speedMultiplier = 1.0f,
+          volume = 1.0f,
+        )
+      }
+    assertTrue(offlineOutcome is com.example.voice.SynthesisOutcome.Failed)
+    val offlineFail = offlineOutcome as com.example.voice.SynthesisOutcome.Failed
+    assertEquals("OFFLINE", offlineFail.reasonCode)
+    assertEquals("Aoede", offlineFail.preservedVoiceId)
+    assertTrue(capturedVoices.isEmpty())
+
+    // Health check reports Gemini AI Voice ready without proxy URL
+    val (healthy, healthDetail) = kotlinx.coroutines.runBlocking {
+      coordinator.checkProviderHealth(VoiceProviderKind.GEMINI_AI_VOICE)
+    }
+    assertTrue(healthy)
+    assertTrue("Aoede" in healthDetail)
+
+    // Switching to unconfigured custom proxy honestly fails without fallback
+    coordinator.updateProvider(VoiceProviderKind.LOCAL_OPEN_SOURCE_PROXY, "", "")
+    assertEquals(VoiceConnectionStatus.UNCONFIGURED, vs.connectionStatus)
+    val (_, proxyFailOutcome) =
+      kotlinx.coroutines.runBlocking {
+        coordinator.speakWithLockedIdentity(
+          rawReply = "Hello",
+          userText = "Hello",
+          gender = VoiceGender.MALE,
+          speedMultiplier = 1.0f,
+          volume = 1.0f,
+        )
+      }
+    assertTrue(proxyFailOutcome is com.example.voice.SynthesisOutcome.Failed)
+    assertEquals("VOICE_NOT_ENROLLED", (proxyFailOutcome as com.example.voice.SynthesisOutcome.Failed).reasonCode)
+
+    // Interrupt resets assistant speaking state cleanly
+    coordinator.interruptAssistant()
+    assertFalse(coordinator.isAssistantSpeaking.value)
+    assertEquals(0f, coordinator.assistantAmplitude.value, 0.001f)
+  }
+
+  @Test
+  fun `state store round trip preserves gemini automatic female voice configuration`() {
+    val original =
+      ShowroomUiState(
+        voiceGender = VoiceGender.FEMALE,
+        voiceSystem =
+          com.example.model.VoiceSystemState(
+            providerKind = VoiceProviderKind.GEMINI_AI_VOICE,
+            geminiVoiceName = "Kore",
+            geminiMaleVoiceName = "Puck",
+          ),
+      )
+    val json = JarvisStateStore.serializeToJsonString(original)
+    val restored = JarvisStateStore.deserializeFromJsonString(json)
+
+    assertEquals(VoiceGender.FEMALE, restored.voiceGender)
+    assertEquals(VoiceProviderKind.GEMINI_AI_VOICE, restored.voiceSystem.providerKind)
+    assertEquals("Kore", restored.voiceSystem.geminiVoiceName)
+    assertEquals("Puck", restored.voiceSystem.geminiMaleVoiceName)
+    assertEquals(VoiceConnectionStatus.UNCONFIGURED, restored.voiceSystem.connectionStatus)
+    assertFalse(restored.voiceSystem.allowSilentFallback)
+  }
+
+  @Test
+  fun `native controller reports honest accessibility instructions when disabled and never falls back to browser for youtube`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val controller = com.example.nativecontrol.NativeAndroidController(context)
+
+    // Back, Recents, Notifications, Quick Settings must all honestly fail & report ACCESSIBILITY hint when disabled
+    val backRes = controller.performGlobalBack()
+    assertFalse(backRes.succeeded)
+    assertEquals("ACCESSIBILITY", backRes.missingPermissionHint)
+
+    val recentsRes = controller.performRecents()
+    assertFalse(recentsRes.succeeded)
+    assertEquals("ACCESSIBILITY", recentsRes.missingPermissionHint)
+
+    val notifRes = controller.openNotificationsShade()
+    assertFalse(notifRes.succeeded)
+    assertEquals("ACCESSIBILITY", notifRes.missingPermissionHint)
+    assertTrue("Settings > Accessibility" in notifRes.message)
+
+    val qsRes = controller.openQuickSettings()
+    assertFalse(qsRes.succeeded)
+    assertEquals("ACCESSIBILITY", qsRes.missingPermissionHint)
+    assertTrue("Settings > Accessibility" in qsRes.message)
+
+    // Missing YouTube in test environment must fail honestly without opening a browser URL intent
+    val shadowApp = org.robolectric.Shadows.shadowOf(context as android.app.Application)
+    val ytRes = controller.searchYouTubeOnDevice("বাংলা নাশিদ")
+    assertFalse(ytRes.succeeded)
+    assertEquals(null, shadowApp.nextStartedActivity)
+    assertTrue("browser" in ytRes.message.lowercase() || "not installed" in ytRes.message.lowercase())
+  }
+
+  @Test
+  fun `gemini voice pipeline plays all chunks of long answer reports playback errors honestly and resumes listening via echo guard`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val engine = com.example.audio.JarvisSpeechEngine(context)
+    var vs = com.example.model.VoiceSystemState()
+    assertEquals(VoiceProviderKind.GEMINI_AI_VOICE, vs.providerKind)
+    assertEquals("Aoede", vs.geminiVoiceName)
+    assertEquals(VoiceConnectionStatus.UNCONFIGURED, vs.connectionStatus)
+
+    val speakingEvents = mutableListOf<Boolean>()
+    val playedChunks = mutableListOf<ByteArray>()
+    val synthesizedVoices = mutableListOf<String>()
+    var shouldFailSynthesis = false
+    var shouldFailPlayback = false
+
+    val provider =
+      com.example.voice.GeminiAiVoiceProvider(
+        context = context,
+        femaleVoiceNameProvider = { vs.geminiVoiceName },
+        maleVoiceNameProvider = { vs.geminiMaleVoiceName },
+        onSpeakingChanged = { speakingEvents.add(it) },
+        synthesizerOverride = { _, voiceName, _ ->
+          if (shouldFailSynthesis) {
+            throw java.io.IOException("Simulated Firebase AI Logic synthesis error")
+          }
+          synthesizedVoices.add(voiceName)
+          com.example.voice.SynthesizedAudioClip(
+            audioBytes = ByteArray(128) { 2 },
+            mimeType = "audio/L16;rate=24000",
+          )
+        },
+        chunkPlayerOverride = { bytes, _, _ ->
+          playedChunks.add(bytes)
+          !shouldFailPlayback
+        },
+      )
+
+    val coordinator =
+      com.example.voice.VoiceSystemCoordinator(
+        context = context,
+        speechEngine = engine,
+        initialStateProvider = { vs },
+        onVoiceStateChanged = { vs = it },
+        onStatusNote = {},
+        onSpeakingChanged = { speakingEvents.add(it) },
+        geminiProviderOverride = provider,
+        hasInternetOverride = { true },
+      )
+
+    // 1. Successful multi-chunk long answer playback -> all parts played, CONNECTED verified, Echo Guard true -> false
+    val longStory =
+      List(8) { idx -> "এটি একটি শিক্ষণীয় বাংলা গল্পের অংশ নম্বর ${idx + 1}, যেখানে সততা ও ধৈর্যের গুরুত্ব বর্ণনা করা হয়েছে।" }
+        .joinToString(" ")
+    val (_, okOutcome) =
+      kotlinx.coroutines.runBlocking {
+        coordinator.speakWithLockedIdentity(
+          rawReply = longStory,
+          userText = "আমাকে একটি বড় গল্প বলো",
+          gender = VoiceGender.FEMALE,
+          speedMultiplier = 1.0f,
+          volume = 1.0f,
+        )
+      }
+    assertTrue(okOutcome is com.example.voice.SynthesisOutcome.Started)
+    val started = okOutcome as com.example.voice.SynthesisOutcome.Started
+    assertEquals("Aoede", started.usedVoiceId)
+    assertTrue(playedChunks.size >= 2)
+    assertEquals(playedChunks.size, synthesizedVoices.size)
+    assertTrue("${playedChunks.size}/${playedChunks.size} part(s)" in started.detail)
+    assertTrue(synthesizedVoices.all { it == "Aoede" })
+    assertEquals(VoiceConnectionStatus.CONNECTED, vs.connectionStatus)
+    assertEquals(listOf(true, false), speakingEvents)
+
+    // 2. Partial multi-chunk playback failure (chunk 1 plays, chunk 2 fails) -> MUST return PLAYBACK_ERROR, never Started
+    speakingEvents.clear()
+    playedChunks.clear()
+    shouldFailPlayback = false
+    var chunkAttempt = 0
+    val partialFailProvider =
+      com.example.voice.GeminiAiVoiceProvider(
+        context = context,
+        femaleVoiceNameProvider = { vs.geminiVoiceName },
+        maleVoiceNameProvider = { vs.geminiMaleVoiceName },
+        onSpeakingChanged = { speakingEvents.add(it) },
+        synthesizerOverride = { _, _, _ ->
+          com.example.voice.SynthesizedAudioClip(
+            audioBytes = ByteArray(128) { 3 },
+            mimeType = "audio/L16;rate=24000",
+          )
+        },
+        chunkPlayerOverride = { bytes, _, _ ->
+          chunkAttempt++
+          playedChunks.add(bytes)
+          chunkAttempt == 1 // chunk 1 succeeds, chunk 2 fails!
+        },
+      )
+    val partialFailCoordinator =
+      com.example.voice.VoiceSystemCoordinator(
+        context = context,
+        speechEngine = engine,
+        initialStateProvider = { vs },
+        onVoiceStateChanged = { vs = it },
+        onStatusNote = {},
+        onSpeakingChanged = { speakingEvents.add(it) },
+        geminiProviderOverride = partialFailProvider,
+        hasInternetOverride = { true },
+      )
+    val (_, playbackFailOutcome) =
+      kotlinx.coroutines.runBlocking {
+        partialFailCoordinator.speakWithLockedIdentity(
+          rawReply = longStory,
+          userText = "আরেকটি বড় গল্প",
+          gender = VoiceGender.FEMALE,
+          speedMultiplier = 1.0f,
+          volume = 1.0f,
+        )
+      }
+    assertTrue(playbackFailOutcome is com.example.voice.SynthesisOutcome.Failed)
+    val playbackFail = playbackFailOutcome as com.example.voice.SynthesisOutcome.Failed
+    assertEquals("PLAYBACK_ERROR", playbackFail.reasonCode)
+    assertEquals("Aoede", playbackFail.preservedVoiceId)
+    assertTrue("1/" in playbackFail.errorMessage)
+    assertEquals(VoiceConnectionStatus.DEGRADED, vs.connectionStatus)
+    org.junit.Assert.assertNotNull(vs.lastProviderError)
+    assertFalse(vs.allowSilentFallback)
+    // Echo Guard still resets cleanly back to false so microphone can resume
+    assertEquals(listOf(true, false), speakingEvents)
+
+    // 3. Switching/re-selecting provider without playback confirmation must NOT claim CONNECTED
+    coordinator.updateProvider(VoiceProviderKind.GEMINI_AI_VOICE, "", "")
+    assertEquals(VoiceConnectionStatus.UNCONFIGURED, vs.connectionStatus)
+
+    // 4. Synthesis failure -> MUST report real error & DEGRADED with zero silent Android TTS fallback
+    speakingEvents.clear()
+    shouldFailPlayback = false
+    shouldFailSynthesis = true
+    val (_, synthFailOutcome) =
+      kotlinx.coroutines.runBlocking {
+        coordinator.speakWithLockedIdentity(
+          rawReply = "আরেকটি প্রশ্ন।",
+          userText = "প্রশ্ন",
+          gender = VoiceGender.FEMALE,
+          speedMultiplier = 1.0f,
+          volume = 1.0f,
+        )
+      }
+    assertTrue(synthFailOutcome is com.example.voice.SynthesisOutcome.Failed)
+    val synthFail = synthFailOutcome as com.example.voice.SynthesisOutcome.Failed
+    assertEquals("Aoede", synthFail.preservedVoiceId)
+    assertEquals(VoiceConnectionStatus.DEGRADED, vs.connectionStatus)
+    org.junit.Assert.assertNotNull(vs.lastProviderError)
+    assertFalse(vs.allowSilentFallback)
+    assertTrue(speakingEvents.isEmpty())
   }
 }

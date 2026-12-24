@@ -307,6 +307,7 @@ data class ShowroomUiState(
   val micPermissionGranted: Boolean = false,
   val micListeningActive: Boolean = false,
   val isMicHardwareLive: Boolean = false,
+  val userVisibleMicOn: Boolean = false,
   val micUiState: com.example.service.MicrophoneUiState = com.example.service.MicrophoneUiState.MICROPHONE_OFF,
   val micStatusReason: String? = null,
   val speechRecognitionAvailable: Boolean = true,
@@ -318,10 +319,10 @@ data class ShowroomUiState(
   val voiceWaveformBands: List<Float> = List(8) { 0f },
   val voicePulseRingTriggerId: Int = 0,
   val speechLanguageMode: SpeechLanguageMode = SpeechLanguageMode.BENGALI,
-  val voiceGender: VoiceGender = VoiceGender.MALE,
+  val voiceGender: VoiceGender = VoiceGender.FEMALE,
   val ttsEnabled: Boolean = true,
   val isSpeaking: Boolean = false,
-  val ttsStatusNote: String = "অনুমোদিত ভয়েস এনরোলমেন্ট বাকি — অন্য কোনো Default ভয়েস ব্যবহার করা হয় না",
+  val ttsStatusNote: String = "স্বয়ংক্রিয় নারী AI ভয়েস কনফিগার্ড (Gemini 3.1 Flash TTS • Aoede — অডিও প্লেব্যাকে যাচাই হবে)",
   // Real Android Hardware & System Telemetry + Live Notifications + Live SMS
   val deviceTelemetry: LiveDeviceTelemetry = LiveDeviceTelemetry(),
   val capturedNotifications: List<CapturedDeviceNotification> = emptyList(),
@@ -338,7 +339,7 @@ data class ShowroomUiState(
   // Dynamic Aliases, Response Modes, Locked Voice Identities, Memory & Self-Diagnostics
   val responseMode: AssistantResponseMode = AssistantResponseMode.SMART,
   val aliases: List<AssistantAlias> = emptyList(),
-  val voiceSystem: VoiceSystemState = VoiceSystemState(),
+  val voiceSystem: VoiceSystemState = defaultAutomaticVoiceSystemState(),
   val approvedMemories: List<UserApprovedMemory> = emptyList(),
   val diagnosticReport: DiagnosticReport = DiagnosticReport(),
   // Derived live tab mirror strings
