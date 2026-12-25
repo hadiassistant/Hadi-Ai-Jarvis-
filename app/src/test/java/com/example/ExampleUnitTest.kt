@@ -2409,4 +2409,310 @@ class ExampleUnitTest {
     assertFalse(com.example.service.JarvisForegroundService.shouldResumeAfterSilence(isHardwareCapturing = true, isRecognizing = true))
     assertTrue(com.example.service.JarvisForegroundService.shouldResumeAfterSilence(isHardwareCapturing = false, isRecognizing = false))
   }
+
+  @Test
+  fun voicePipelineDiagnosticsRecordsAllElevenStagesCaptureHealthAndCapsHistory() {
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+    val allStages = com.example.service.VoicePipelineState.entries
+    assertEquals(11, allStages.size)
+
+    allStages.forEachIndexed { idx, stage ->
+      com.example.service.VoicePipelineDiagnostics.record(stage, "detail_$idx", nowMs = 1000L + idx)
+    }
+    val snap = com.example.service.VoicePipelineDiagnostics.snapshot.value
+    assertEquals(allStages.map { it.name }, snap.recentEvents.map { it.stage.name })
+    assertEquals(com.example.service.VoicePipelineState.VOICE_PIPELINE_ERROR, snap.currentStage)
+    assertEquals("detail_${allStages.indexOf(com.example.service.VoicePipelineState.TRANSCRIPT_RECEIVED)}", snap.lastTranscript)
+    assertEquals("detail_${allStages.indexOf(com.example.service.VoicePipelineState.INTENT_ROUTED)}", snap.lastRoutingDestination)
+    assertEquals("detail_${allStages.indexOf(com.example.service.VoicePipelineState.VOICE_PIPELINE_ERROR)}", snap.lastError)
+
+    val health =
+      com.example.service.CaptureHealthSnapshot(
+        isCapturing = true,
+        sampleRateHz = 16_000,
+        minBufferBytes = 1280,
+        allocatedBufferBytes = 2560,
+        framesRead = 120L,
+        zeroLengthReadCount = 1L,
+        readErrorCount = 0L,
+        lastRms = 412.5,
+        lastDb = -38.0f,
+        silentInputDetected = false,
+        permissionGranted = true,
+      )
+    com.example.service.VoicePipelineDiagnostics.updateCaptureHealth(health)
+    val summary = com.example.service.VoicePipelineDiagnostics.snapshot.value.captureHealth.toReadableSummary()
+    assertTrue("capturing=true" in summary)
+    assertTrue("16000Hz/MONO/PCM_16BIT" in summary)
+    assertTrue("reads=120" in summary)
+    assertTrue("zero=1" in summary)
+    assertTrue("silent=false" in summary)
+
+    // Verify bounded ring buffer cap (40 events max)
+    repeat(50) { i ->
+      com.example.service.VoicePipelineDiagnostics.record(
+        com.example.service.VoicePipelineState.MIC_CAPTURE_ACTIVE,
+        "tick_$i",
+      )
+    }
+    assertEquals(40, com.example.service.VoicePipelineDiagnostics.snapshot.value.recentEvents.size)
+    assertEquals("tick_49", com.example.service.VoicePipelineDiagnostics.snapshot.value.recentEvents.last().detail)
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+  }
+
+  @Test
+  fun recognitionCooldownAndErrorFormattingPreventBeepLoops() {
+    val busyDelay =
+      com.example.service.JarvisForegroundService.computeRecognitionCooldownMs(
+        isNoMatch = false,
+        isBusyOrLangError = true,
+        defaultDelayMs = 200L,
+      )
+    assertTrue(busyDelay >= com.example.service.JarvisForegroundService.BUSY_ERROR_BACKOFF_MS)
+
+    val noMatchDelay =
+      com.example.service.JarvisForegroundService.computeRecognitionCooldownMs(
+        isNoMatch = true,
+        isBusyOrLangError = false,
+        defaultDelayMs = 260L,
+      )
+    assertTrue(noMatchDelay >= com.example.service.JarvisForegroundService.NO_MATCH_COOLDOWN_MS)
+
+    val afterCmdDelay =
+      com.example.service.JarvisForegroundService.computeRecognitionCooldownMs(
+        isNoMatch = false,
+        isBusyOrLangError = false,
+        defaultDelayMs = 300L,
+      )
+    assertTrue(afterCmdDelay >= com.example.service.JarvisForegroundService.AFTER_COMMAND_RESUME_MS)
+
+    val busyMsgEn =
+      com.example.audio.JarvisSpeechEngine.formatRecognitionErrorMessage(
+        android.speech.SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+        isEnglish = true,
+      )
+    assertTrue("busy" in busyMsgEn.lowercase())
+    assertTrue(com.example.service.JarvisForegroundService.isBusyOrLanguageUnavailableError(busyMsgEn))
+
+    val langMsgEn =
+      com.example.audio.JarvisSpeechEngine.formatRecognitionErrorMessage(
+        android.speech.SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+        isEnglish = true,
+      )
+    assertTrue("language" in langMsgEn.lowercase())
+    assertTrue(com.example.service.JarvisForegroundService.isBusyOrLanguageUnavailableError(langMsgEn))
+
+    val disconnectedMsgEn =
+      com.example.audio.JarvisSpeechEngine.formatRecognitionErrorMessage(
+        android.speech.SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
+        isEnglish = true,
+      )
+    assertTrue("disconnected" in disconnectedMsgEn.lowercase())
+    assertTrue(com.example.service.JarvisForegroundService.isBusyOrLanguageUnavailableError(disconnectedMsgEn))
+
+    val langNotSupportedBn =
+      com.example.audio.JarvisSpeechEngine.formatRecognitionErrorMessage(
+        android.speech.SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+        isEnglish = false,
+      )
+    assertTrue("ভাষা" in langNotSupportedBn)
+    assertTrue(com.example.service.JarvisForegroundService.isBusyOrLanguageUnavailableError(langNotSupportedBn))
+  }
+
+  @Test
+  fun bengaliAndEnglishTranscriptsRouteAccuratelyBetweenAiAndDeviceCommands() {
+    val telemetry = com.example.telemetry.LiveDeviceTelemetry()
+
+    // Device commands MUST execute locally with NATIVE_OPEN_APP
+    val openCommands =
+      listOf(
+        "Open YouTube" to "youtube",
+        "ইউটিউব খোলো" to "youtube",
+        "Open Telegram" to "telegram",
+        "টেলিগ্রাম খোলো" to "telegram",
+      )
+    openCommands.forEach { (cmd, expectedTarget) ->
+      val res =
+        com.example.ai.OfflineCommandProcessor.tryHandle(
+          text = cmd,
+          telemetry = telemetry,
+          languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+        )
+      assertTrue("Expected local command handling for '$cmd'", res.handledLocally)
+      assertTrue(
+        "Expected NATIVE_OPEN_APP targeting '$expectedTarget' for '$cmd'",
+        res.actions.any {
+          it.type == com.example.ai.PlannedActionType.NATIVE_OPEN_APP &&
+            it.target.equals(expectedTarget, ignoreCase = true)
+        },
+      )
+    }
+
+    // General knowledge / stories MUST NOT be captured locally — route to Gemini AI Brain
+    val aiQuestions =
+      listOf(
+        "Tell me a story",
+        "আমাকে একটি শিক্ষণীয় গল্প বলো",
+        "What is the capital of Bangladesh?",
+        "বাংলাদেশের রাজধানী কী?",
+      )
+    aiQuestions.forEach { q ->
+      val res =
+        com.example.ai.OfflineCommandProcessor.tryHandle(
+          text = q,
+          telemetry = telemetry,
+          languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+        )
+      assertFalse("Expected Gemini AI routing for question '$q'", res.handledLocally)
+    }
+  }
+
+  @Test
+  fun pcmPreRollAssemblerPreservesInitialAudioFramesAndEmitsValidWavWithoutLoss() {
+    val sampleRate = 16_000
+    val frameSize = 1024 // 64ms per frame
+    val assembler =
+      com.example.audio.PcmPreRollUtteranceAssembler(
+        sampleRateHz = sampleRate,
+        preRollMs = 256L, // 4096 samples = 4 frames
+        triggerHoldMs = 128L, // 2 frames
+        endSilenceMs = 128L, // 2 frames
+        maxUtteranceMs = 2000L,
+        minVoicedMs = 128L,
+      )
+
+    // 1. Feed 2 quiet pre-roll frames containing unique marker values BEFORE speech crosses VAD threshold
+    val preRoll1 = ShortArray(frameSize) { i -> (100 + i % 50).toShort() }
+    val preRoll2 = ShortArray(frameSize) { i -> (200 + i % 50).toShort() }
+    assertEquals(null, assembler.processFrame(preRoll1, frameSize, isSpeechLike = false))
+    assertEquals(null, assembler.processFrame(preRoll2, frameSize, isSpeechLike = false))
+    assertEquals(frameSize * 2, assembler.currentPreRollSampleCount)
+    assertEquals(com.example.audio.PcmPreRollUtteranceAssembler.State.IDLE_PRE_ROLL, assembler.state)
+
+    // 2. Opening word frames that trigger VAD (2 x 64ms = 128ms)
+    val wordStart1 = ShortArray(frameSize) { 1111 }
+    val wordStart2 = ShortArray(frameSize) { 2222 }
+    assertEquals(null, assembler.processFrame(wordStart1, frameSize, isSpeechLike = true))
+    assertEquals(null, assembler.processFrame(wordStart2, frameSize, isSpeechLike = true))
+    // MUST have flushed pre-roll + opening word frames into CAPTURING_UTTERANCE without losing a single sample!
+    assertEquals(com.example.audio.PcmPreRollUtteranceAssembler.State.CAPTURING_UTTERANCE, assembler.state)
+    assertEquals(frameSize * 4, assembler.currentUtteranceSampleCount)
+
+    // 3. Middle spoken frame + 2 trailing silence frames to finish the utterance
+    val wordMid = ShortArray(frameSize) { 3333 }
+    val tailSilence1 = ShortArray(frameSize) { 10 }
+    val tailSilence2 = ShortArray(frameSize) { 11 }
+    assertEquals(null, assembler.processFrame(wordMid, frameSize, isSpeechLike = true))
+    assertEquals(null, assembler.processFrame(tailSilence1, frameSize, isSpeechLike = false))
+    val emitted = assembler.processFrame(tailSilence2, frameSize, isSpeechLike = false)
+    assertTrue("Expected complete utterance WAV after end silence", emitted != null)
+    emitted!!
+
+    // Verify valid RIFF/WAVE header & exact sample-for-sample preservation from pre-roll through tail
+    assertTrue(com.example.voice.GeminiAiVoiceProvider.isRiffWave(emitted.wavBytes))
+    assertEquals(frameSize * 7, emitted.pcmSampleCount)
+    assertEquals(frameSize * 4, emitted.preRollSampleCount)
+    val decoded = com.example.audio.PcmPreRollUtteranceAssembler.littleEndianWavToSamples(emitted.wavBytes)
+    assertEquals(frameSize * 7, decoded.size)
+    // First spoken pre-roll marker preserved intact at index 0!
+    assertEquals(preRoll1[0], decoded[0])
+    assertEquals(preRoll2[0], decoded[frameSize])
+    // Opening VAD trigger syllables preserved intact!
+    assertEquals(1111.toShort(), decoded[frameSize * 2])
+    assertEquals(2222.toShort(), decoded[frameSize * 3])
+    // Live continuation frame preserved intact!
+    assertEquals(3333.toShort(), decoded[frameSize * 4])
+    // Trailing silence tail preserved intact!
+    assertEquals(10.toShort(), decoded[frameSize * 5])
+    assertEquals(11.toShort(), decoded[frameSize * 6])
+
+    // Assembler immediately returned to IDLE_PRE_ROLL so AudioRecord stays alive without teardown!
+    assertEquals(com.example.audio.PcmPreRollUtteranceAssembler.State.IDLE_PRE_ROLL, assembler.state)
+    assertEquals(0, assembler.currentUtteranceSampleCount)
+
+    // Echo Guard reset() must clear buffered pre-roll completely
+    assembler.processFrame(preRoll1, frameSize, isSpeechLike = false)
+    assertTrue(assembler.currentPreRollSampleCount > 0)
+    assembler.reset()
+    assertEquals(0, assembler.currentPreRollSampleCount)
+  }
+
+  @Test
+  fun pcmPreRollAssemblerRejectsBriefTransientSpikesAndEnforcesMaxUtteranceCap() {
+    val frameSize = 1024
+    val assembler =
+      com.example.audio.PcmPreRollUtteranceAssembler(
+        sampleRateHz = 16_000,
+        preRollMs = 200L,
+        triggerHoldMs = 64L,
+        endSilenceMs = 128L,
+        maxUtteranceMs = 512L,
+        minVoicedMs = 256L, // requires at least 4 voiced frames
+      )
+
+    // Single brief click/pop (64ms) followed by silence -> must emit null (no wasted STT call / beep)
+    val click = ShortArray(frameSize) { 5000 }
+    val silence = ShortArray(frameSize) { 0 }
+    assertEquals(null, assembler.processFrame(click, frameSize, isSpeechLike = true))
+    assertEquals(null, assembler.processFrame(silence, frameSize, isSpeechLike = false))
+    assertEquals(null, assembler.processFrame(silence, frameSize, isSpeechLike = false))
+    assertEquals(com.example.audio.PcmPreRollUtteranceAssembler.State.IDLE_PRE_ROLL, assembler.state)
+
+    // Continuous loud speech exceeding maxUtteranceMs must finalize cleanly without unbounded growth
+    var finalized: com.example.audio.CapturedPcmUtterance? = null
+    repeat(12) {
+      val out = assembler.processFrame(click, frameSize, isSpeechLike = true)
+      if (out != null && finalized == null) finalized = out
+    }
+    assertTrue("Expected utterance finalized at maxUtteranceMs cap", finalized != null)
+    assertTrue(finalized!!.pcmSampleCount <= (16_000 * 512L) / 1000L)
+    assertTrue(com.example.voice.GeminiAiVoiceProvider.isRiffWave(finalized!!.wavBytes))
+  }
+
+  @Test
+  fun evaluateTranscriptForEmitHandlesWakeWordCommandFollowUpAndRejections() {
+    // 1. Wake word + command together -> emits command with wakeVerifiedCountDelta=1
+    val wakeAndCmd =
+      com.example.service.JarvisForegroundService.evaluateTranscriptForEmit(
+        transcript = "JARVIS YouTube খোলো",
+        verifyWakeWord = true,
+        aliases = emptyList(),
+        minConfidence = 0.65f,
+      )
+    assertTrue(wakeAndCmd is com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.EmitCommand)
+    val emitted = wakeAndCmd as com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.EmitCommand
+    assertEquals(1, emitted.wakeVerifiedCountDelta)
+    assertTrue("YouTube" in emitted.commandText)
+
+    // 2. Wake word alone -> enters follow-up window without restarting mic or beeping
+    val wakeOnly =
+      com.example.service.JarvisForegroundService.evaluateTranscriptForEmit(
+        transcript = "জার্ভিস",
+        verifyWakeWord = true,
+        aliases = emptyList(),
+        minConfidence = 0.65f,
+      )
+    assertTrue(wakeOnly is com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.AwaitFollowUpCommand)
+
+    // 3. Follow-up or continuous command (verifyWakeWord = false) -> emits verbatim without double wake word
+    val directCmd =
+      com.example.service.JarvisForegroundService.evaluateTranscriptForEmit(
+        transcript = "Open Telegram",
+        verifyWakeWord = false,
+        aliases = emptyList(),
+        minConfidence = 0.65f,
+      )
+    assertTrue(directCmd is com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.EmitCommand)
+    assertEquals("Open Telegram", (directCmd as com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.EmitCommand).commandText)
+
+    // 4. Random background conversation when wake word required -> rejected honestly
+    val noiseTalk =
+      com.example.service.JarvisForegroundService.evaluateTranscriptForEmit(
+        transcript = "আজকে বাজার থেকে কী আনবো",
+        verifyWakeWord = true,
+        aliases = emptyList(),
+        minConfidence = 0.65f,
+      )
+    assertTrue(noiseTalk is com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.Rejected)
+  }
 }

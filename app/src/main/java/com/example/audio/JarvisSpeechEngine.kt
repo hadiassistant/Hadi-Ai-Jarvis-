@@ -190,13 +190,19 @@ class JarvisSpeechEngine(private val context: Context) {
         recognizer.setRecognitionListener(
           object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-              if (!finished.get()) onReady()
+              if (!finished.get() && requestSequence.get() == myRequest) {
+                com.example.service.VoicePipelineDiagnostics.record(
+                  com.example.service.VoicePipelineState.SPEECH_RECOGNITION_ACTIVE,
+                  "lang=${resolvePrimaryLanguageTag(languageMode)} offline=$preferOffline",
+                )
+                onReady()
+              }
             }
 
             override fun onBeginningOfSpeech() {}
 
             override fun onRmsChanged(rmsdB: Float) {
-              if (finished.get()) return
+              if (finished.get() || requestSequence.get() != myRequest) return
               val clamped = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
               val normalized = clamped.toDouble().pow(0.75).toFloat().coerceIn(0f, 1f)
               for (i in 0 until 8) {
@@ -219,38 +225,31 @@ class JarvisSpeechEngine(private val context: Context) {
             override fun onEndOfSpeech() {}
 
             override fun onError(error: Int) {
+              if (requestSequence.get() != myRequest) {
+                releaseRecognizerOnly(recognizer)
+                return
+              }
               if (!finished.compareAndSet(false, true)) return
               val isNoMatch =
                 error == SpeechRecognizer.ERROR_NO_MATCH ||
                   error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
               val isEn = languageMode == SpeechLanguageMode.ENGLISH
-              val msg =
-                when (error) {
-                  SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                    if (isEn) "Microphone permission is required for voice commands."
-                    else "ভয়েস কমান্ডের জন্য মাইক্রোফোন পারমিশন প্রয়োজন, স্যার।"
-                  SpeechRecognizer.ERROR_NO_MATCH ->
-                    if (isEn) "No speech detected. Please speak clearly or tap Mic again."
-                    else "কোনো কথা স্পষ্ট শোনা যায়নি, স্যার। আবার মাইক্রোফোনে ট্যাপ করে বলুন।"
-                  SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                    if (isEn) "Speech timed out. Tap Mic when ready to speak."
-                    else "কথা বলার সময় শেষ হয়েছে, স্যার। প্রস্তুত হলে আবার মাইক্রোফোন চাপুন।"
-                  SpeechRecognizer.ERROR_NETWORK,
-                  SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                    if (isEn) "Speech recognizer network unavailable."
-                    else "ভয়েস রেকগনিশনের জন্য নেটওয়ার্ক সংযোগ পাওয়া যায়নি; অফলাইন ভয়েস বা চ্যাট ব্যবহার করুন।"
-                  SpeechRecognizer.ERROR_AUDIO ->
-                    if (isEn) "Audio recording error."
-                    else "অডিও গ্রহণে সমস্যা হয়েছে, স্যার।"
-                  else ->
-                    if (isEn) "Speech recognition unavailable (code $error)."
-                    else "ভয়েস রেকগনিশন সমস্যা হয়েছে (কোড $error)।"
-                }
+              val msg = formatRecognitionErrorMessage(error, isEn)
+              if (!isNoMatch) {
+                com.example.service.VoicePipelineDiagnostics.record(
+                  com.example.service.VoicePipelineState.VOICE_PIPELINE_ERROR,
+                  "SpeechRecognizer error=$error ($msg)",
+                )
+              }
               releaseRecognizerOnly(recognizer)
               onError(msg, isNoMatch)
             }
 
             override fun onResults(results: Bundle?) {
+              if (requestSequence.get() != myRequest) {
+                releaseRecognizerOnly(recognizer)
+                return
+              }
               if (!finished.compareAndSet(false, true)) return
               val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
               val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
@@ -266,7 +265,7 @@ class JarvisSpeechEngine(private val context: Context) {
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
-              if (finished.get()) return
+              if (finished.get() || requestSequence.get() != myRequest) return
               val matches =
                 partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
               val partial = pickBestRecognitionCandidate(matches, languageMode)
@@ -283,6 +282,10 @@ class JarvisSpeechEngine(private val context: Context) {
         recognizer.startListening(intent)
       } catch (e: Exception) {
         Log.e(TAG, "Failed to start SpeechRecognizer", e)
+        com.example.service.VoicePipelineDiagnostics.record(
+          com.example.service.VoicePipelineState.VOICE_PIPELINE_ERROR,
+          "SpeechRecognizer start exception: ${e.localizedMessage ?: e.javaClass.simpleName}",
+        )
         onError(e.localizedMessage ?: "ভয়েস রেকগনিশন চালু করা যায়নি।", false)
       }
     }
@@ -340,6 +343,39 @@ class JarvisSpeechEngine(private val context: Context) {
         SpeechLanguageMode.ENGLISH -> "en-US"
       }
 
+    fun formatRecognitionErrorMessage(error: Int, isEnglish: Boolean): String =
+      when (error) {
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+          if (isEnglish) "Microphone permission is required for voice commands."
+          else "ভয়েস কমান্ডের জন্য মাইক্রোফোন পারমিশন প্রয়োজন, স্যার।"
+        SpeechRecognizer.ERROR_NO_MATCH ->
+          if (isEnglish) "No speech detected. Please speak clearly."
+          else "কোনো কথা স্পষ্ট শোনা যায়নি, স্যার।"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+          if (isEnglish) "Speech timed out while waiting for voice input."
+          else "কথা বলার সময় শেষ হয়েছে, স্যার।"
+        SpeechRecognizer.ERROR_NETWORK,
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+          if (isEnglish) "Speech recognizer network unavailable."
+          else "ভয়েস রেকগনিশনের জন্য নেটওয়ার্ক সংযোগ পাওয়া যায়নি।"
+        SpeechRecognizer.ERROR_AUDIO ->
+          if (isEnglish) "Audio recording error."
+          else "অডিও গ্রহণে সমস্যা হয়েছে, স্যার।"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+          if (isEnglish) "Speech recognizer is busy; pausing briefly."
+          else "ভয়েস রেকগনিশন সার্ভিস ব্যস্ত; কিছুক্ষণ বিরতি দেওয়া হচ্ছে।"
+        SpeechRecognizer.ERROR_SERVER_DISCONNECTED ->
+          if (isEnglish) "Speech recognition service disconnected."
+          else "ভয়েস রেকগনিশন সার্ভিস বিচ্ছিন্ন হয়েছে।"
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+          if (isEnglish) "Selected speech language pack is unavailable (code $error)."
+          else "নির্বাচিত ভাষা প্যাক পাওয়া যায়নি (কোড $error)।"
+        else ->
+          if (isEnglish) "Speech recognition unavailable (code $error)."
+          else "ভয়েস রেকগনিশন সমস্যা হয়েছে (কোড $error)।"
+      }
+
     fun buildSpeechIntent(
       languageMode: SpeechLanguageMode,
       preferOffline: Boolean = false,
@@ -354,9 +390,10 @@ class JarvisSpeechEngine(private val context: Context) {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, primaryLang)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-        if (preferOffline) {
-          putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-        }
+        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2200L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
         // Always include bn-BD, bn-IN, and en-US hints so Bengali-English mixed speech works reliably
         val additional =
           when (languageMode) {

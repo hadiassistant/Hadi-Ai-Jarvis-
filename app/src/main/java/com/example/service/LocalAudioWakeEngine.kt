@@ -7,6 +7,8 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import androidx.core.content.ContextCompat
+import com.example.audio.CapturedPcmUtterance
+import com.example.audio.PcmPreRollUtteranceAssembler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,13 +21,17 @@ import kotlin.math.log10
 import kotlin.math.sqrt
 
 /**
- * Pure on-device Voice Activity Detector (VAD) & adaptive noise-floor engine.
- * Runs 100% locally on the phone — NO audio is ever uploaded to the cloud during standby.
+ * Continuous single-owner on-device AudioRecord capture engine with a local RAM pre-roll ring
+ * buffer ([PcmPreRollUtteranceAssembler]).
  *
- * Enforces:
- * - Single active AudioRecord session via [AtomicBoolean] lock.
- * - Echo suppression guard + acoustic tail when JARVIS is speaking.
- * - Honest hardware failure reporting (never fakes active listening).
+ * Guarantees:
+ * - Runs 100% locally in RAM during standby — NO audio is ever uploaded to the cloud until a real
+ *   spoken utterance finishes.
+ * - Preserves the initial ~1000ms of audio captured BEFORE VAD crossed threshold so the opening
+ *   syllables of every command ("JARVIS", "YouTube খোলো", "Open YouTube") are NEVER clipped.
+ * - NEVER tears down or recreates AudioRecord when speech begins or ends — single continuous
+ *   capture session eliminates handoff gaps and Android SpeechRecognizer beep loops.
+ * - Echo suppression guard + acoustic tail clears the pre-roll buffer while JARVIS speaks.
  */
 class LocalAudioWakeEngine(
   private val context: Context,
@@ -38,8 +44,22 @@ class LocalAudioWakeEngine(
   private var captureJob: Job? = null
   @Volatile private var audioRecord: AudioRecord? = null
 
+  private val assemblerLock = Any()
+  private val utteranceAssembler =
+    PcmPreRollUtteranceAssembler(
+      sampleRateHz = SAMPLE_RATE_HZ,
+      preRollMs = PRE_ROLL_MS,
+      triggerHoldMs = TRIGGER_HOLD_MS,
+      endSilenceMs = END_SILENCE_MS,
+      maxUtteranceMs = MAX_UTTERANCE_MS,
+      minVoicedMs = MIN_VOICED_MS,
+    )
+
   private var noiseFloorRms = 180.0
-  private var consecutiveSpeechMs = 0L
+
+  @Volatile private var lastHealthPublishMs: Long = 0L
+  @Volatile var lastCaptureHealth: CaptureHealthSnapshot = CaptureHealthSnapshot()
+    private set
 
   val isHardwareCapturing: Boolean
     get() = running.get() && !pausedForEcho && audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING
@@ -47,12 +67,16 @@ class LocalAudioWakeEngine(
   fun setAssistantSpeaking(speaking: Boolean) {
     if (speaking) {
       pausedForEcho = true
-      consecutiveSpeechMs = 0L
+      synchronized(assemblerLock) {
+        utteranceAssembler.reset()
+      }
     } else {
       pausedForEcho = false
-      // Acoustic tail suppression prevents speaker reverb from self-triggering a command
+      // Acoustic tail suppression prevents speaker reverb from entering pre-roll or self-triggering
       suppressUntilEpochMs = System.currentTimeMillis() + ECHO_TAIL_SUPPRESSION_MS
-      consecutiveSpeechMs = 0L
+      synchronized(assemblerLock) {
+        utteranceAssembler.reset()
+      }
     }
   }
 
@@ -60,14 +84,23 @@ class LocalAudioWakeEngine(
     scope: CoroutineScope,
     onHardwareStateChanged: (active: Boolean) -> Unit,
     onLevel: (normalized: Float, decibels: Float) -> Unit,
-    onSpeechDetected: () -> Unit,
+    onUtteranceCaptured: (CapturedPcmUtterance) -> Unit,
     onHardwareError: (String) -> Unit,
   ): Boolean {
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
       PackageManager.PERMISSION_GRANTED
     ) {
+      val err = "RECORD_AUDIO permission granted নয় — Always Listening চালু করা যায়নি।"
+      publishHealth(
+        CaptureHealthSnapshot(
+          isCapturing = false,
+          permissionGranted = false,
+          lastError = "RECORD_AUDIO_DENIED",
+        )
+      )
+      VoicePipelineDiagnostics.record(VoicePipelineState.VOICE_PIPELINE_ERROR, "MIC_PERMISSION_DENIED")
       onHardwareStateChanged(false)
-      onHardwareError("RECORD_AUDIO permission granted নয় — Always Listening চালু করা যায়নি।")
+      onHardwareError(err)
       return false
     }
     if (!running.compareAndSet(false, true)) {
@@ -84,11 +117,21 @@ class LocalAudioWakeEngine(
       )
     if (minBuf <= 0) {
       running.set(false)
+      publishHealth(
+        CaptureHealthSnapshot(
+          isCapturing = false,
+          minBufferBytes = minBuf,
+          permissionGranted = true,
+          lastError = "INVALID_MIN_BUFFER_$minBuf",
+        )
+      )
+      VoicePipelineDiagnostics.record(VoicePipelineState.VOICE_PIPELINE_ERROR, "AudioRecord invalid minBuf=$minBuf")
       onHardwareStateChanged(false)
       onHardwareError("AudioRecord buffer initialization failed on this device.")
       return false
     }
 
+    val allocatedBufBytes = (minBuf * 2).coerceAtLeast(FRAME_SAMPLES * 4)
     val recorder =
       try {
         AudioRecord(
@@ -96,15 +139,38 @@ class LocalAudioWakeEngine(
           SAMPLE_RATE_HZ,
           AudioFormat.CHANNEL_IN_MONO,
           AudioFormat.ENCODING_PCM_16BIT,
-          (minBuf * 2).coerceAtLeast(FRAME_SAMPLES * 4),
+          allocatedBufBytes,
         )
       } catch (e: SecurityException) {
         running.set(false)
+        publishHealth(
+          CaptureHealthSnapshot(
+            isCapturing = false,
+            minBufferBytes = minBuf,
+            allocatedBufferBytes = allocatedBufBytes,
+            permissionGranted = false,
+            lastError = "SECURITY_EXCEPTION",
+          )
+        )
+        VoicePipelineDiagnostics.record(VoicePipelineState.VOICE_PIPELINE_ERROR, "AudioRecord SecurityException")
         onHardwareStateChanged(false)
         onHardwareError("মাইক্রোফোন অ্যাক্সেস প্রত্যাখ্যাত হয়েছে।")
         return false
       } catch (e: Throwable) {
         running.set(false)
+        publishHealth(
+          CaptureHealthSnapshot(
+            isCapturing = false,
+            minBufferBytes = minBuf,
+            allocatedBufferBytes = allocatedBufBytes,
+            permissionGranted = true,
+            lastError = e.localizedMessage ?: "AUDIO_RECORD_INIT_FAILED",
+          )
+        )
+        VoicePipelineDiagnostics.record(
+          VoicePipelineState.VOICE_PIPELINE_ERROR,
+          "AudioRecord init failed: ${e.localizedMessage ?: e.javaClass.simpleName}",
+        )
         onHardwareStateChanged(false)
         onHardwareError(e.localizedMessage ?: "AudioRecord তৈরি করা যায়নি।")
         return false
@@ -113,18 +179,34 @@ class LocalAudioWakeEngine(
     if (recorder.state != AudioRecord.STATE_INITIALIZED) {
       recorder.release()
       running.set(false)
+      publishHealth(
+        CaptureHealthSnapshot(
+          isCapturing = false,
+          minBufferBytes = minBuf,
+          allocatedBufferBytes = allocatedBufBytes,
+          permissionGranted = true,
+          lastError = "STATE_UNINITIALIZED",
+        )
+      )
+      VoicePipelineDiagnostics.record(VoicePipelineState.VOICE_PIPELINE_ERROR, "AudioRecord STATE_UNINITIALIZED")
       onHardwareStateChanged(false)
       onHardwareError("ডিভাইস মাইক্রোফোন অন্য অ্যাপ ব্যবহার করছে বা প্রস্তুত নয়।")
       return false
     }
 
     audioRecord = recorder
-    consecutiveSpeechMs = 0L
+    synchronized(assemblerLock) {
+      utteranceAssembler.reset()
+    }
 
     captureJob =
       scope.launch(Dispatchers.IO) {
         val pcmBuffer = ShortArray(FRAME_SAMPLES)
-        var endedBySpeechHandoff = false
+        var framesRead = 0L
+        var zeroReads = 0L
+        var readErrors = 0L
+        var consecutiveSilentFrames = 0L
+        var consecutiveReadErrors = 0
         try {
           if (activeSessionId != mySession) return@launch
           recorder.startRecording()
@@ -132,60 +214,150 @@ class LocalAudioWakeEngine(
             throw IllegalStateException("AudioRecord did not enter RECORDING state.")
           }
           if (activeSessionId != mySession) return@launch
+          publishHealth(
+            CaptureHealthSnapshot(
+              isCapturing = true,
+              sampleRateHz = SAMPLE_RATE_HZ,
+              channelLabel = "MONO",
+              formatLabel = "PCM_16BIT",
+              minBufferBytes = minBuf,
+              allocatedBufferBytes = allocatedBufBytes,
+              permissionGranted = true,
+            )
+          )
+          VoicePipelineDiagnostics.record(
+            VoicePipelineState.MIC_CAPTURE_ACTIVE,
+            "${SAMPLE_RATE_HZ}Hz MONO PCM_16BIT buf=${allocatedBufBytes}B",
+          )
           onHardwareStateChanged(true)
 
-          var consecutiveReadErrors = 0
           while (isActive && running.get() && activeSessionId == mySession) {
             val read = recorder.read(pcmBuffer, 0, pcmBuffer.size)
             if (read < 0) {
+              readErrors++
               consecutiveReadErrors++
+              publishHealthThrottled(
+                CaptureHealthSnapshot(
+                  isCapturing = false,
+                  sampleRateHz = SAMPLE_RATE_HZ,
+                  channelLabel = "MONO",
+                  formatLabel = "PCM_16BIT",
+                  minBufferBytes = minBuf,
+                  allocatedBufferBytes = allocatedBufBytes,
+                  framesRead = framesRead,
+                  zeroLengthReadCount = zeroReads,
+                  readErrorCount = readErrors,
+                  permissionGranted = true,
+                  lastError = "READ_ERROR_$read",
+                )
+              )
               if (consecutiveReadErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
                 throw IllegalStateException("AudioRecord read error ($read) — microphone disconnected or revoked.")
               }
               continue
             }
-            if (read == 0) continue
+            if (read == 0) {
+              zeroReads++
+              if (zeroReads % 20L == 0L) {
+                publishHealthThrottled(
+                  CaptureHealthSnapshot(
+                    isCapturing = true,
+                    sampleRateHz = SAMPLE_RATE_HZ,
+                    channelLabel = "MONO",
+                    formatLabel = "PCM_16BIT",
+                    minBufferBytes = minBuf,
+                    allocatedBufferBytes = allocatedBufBytes,
+                    framesRead = framesRead,
+                    zeroLengthReadCount = zeroReads,
+                    readErrorCount = readErrors,
+                    silentInputDetected = true,
+                    permissionGranted = true,
+                    lastError = "ZERO_LENGTH_BUFFERS",
+                  )
+                )
+              }
+              continue
+            }
             consecutiveReadErrors = 0
+            framesRead++
 
             val frame = analyzePcmFrame(pcmBuffer, read)
+            if (frame.rms < SILENT_FRAME_RMS) {
+              consecutiveSilentFrames++
+            } else {
+              consecutiveSilentFrames = 0L
+            }
+            val silentDetected = consecutiveSilentFrames >= SILENT_FRAMES_THRESHOLD
+            publishHealthThrottled(
+              CaptureHealthSnapshot(
+                isCapturing = true,
+                sampleRateHz = SAMPLE_RATE_HZ,
+                channelLabel = "MONO",
+                formatLabel = "PCM_16BIT",
+                minBufferBytes = minBuf,
+                allocatedBufferBytes = allocatedBufBytes,
+                framesRead = framesRead,
+                zeroLengthReadCount = zeroReads,
+                readErrorCount = readErrors,
+                lastRms = frame.rms,
+                lastDb = frame.decibels,
+                silentInputDetected = silentDetected,
+                permissionGranted = true,
+              )
+            )
             onLevel(frame.normalizedLevel, frame.decibels)
 
             val now = System.currentTimeMillis()
             if (pausedForEcho || now < suppressUntilEpochMs) {
-              consecutiveSpeechMs = 0L
+              synchronized(assemblerLock) {
+                utteranceAssembler.reset()
+              }
               continue
             }
 
-            // Adaptive ambient noise floor updates slowly when audio is quiet
-            if (frame.rms < noiseFloorRms * 1.45) {
-              noiseFloorRms = (noiseFloorRms * 0.94 + frame.rms * 0.06).coerceIn(110.0, 2200.0)
+            // Adaptive ambient noise floor updates smoothly when audio is quiet and idle
+            val inIdleStandby =
+              synchronized(assemblerLock) {
+                utteranceAssembler.state == PcmPreRollUtteranceAssembler.State.IDLE_PRE_ROLL
+              }
+            if (inIdleStandby && frame.rms < noiseFloorRms * 1.45) {
+              noiseFloorRms = (noiseFloorRms * 0.94 + frame.rms * 0.06).coerceIn(140.0, 2600.0)
             }
 
             val dynamicThreshold = (noiseFloorRms * SPEECH_TO_NOISE_RATIO).coerceAtLeast(MIN_SPEECH_RMS)
-            val frameMs = (read * 1000L) / SAMPLE_RATE_HZ
+            val speechLike = isSpeechLikeFrame(frame, dynamicThreshold)
 
-            if (isSpeechLikeFrame(frame, dynamicThreshold)) {
-              consecutiveSpeechMs += frameMs
-              if (consecutiveSpeechMs >= TRIGGER_HOLD_MS) {
-                consecutiveSpeechMs = 0L
-                endedBySpeechHandoff = true
-                // Release AudioRecord BEFORE notifying SpeechRecognizer (strict single-session lock!)
-                stopInternal(expectedSessionId = mySession)
-                onHardwareStateChanged(false)
-                onSpeechDetected()
-                return@launch
+            // Continuous pre-roll + live utterance capture — AudioRecord is NEVER released or restarted!
+            val completedUtterance =
+              synchronized(assemblerLock) {
+                utteranceAssembler.processFrame(
+                  samples = pcmBuffer,
+                  count = read,
+                  isSpeechLike = speechLike,
+                )
               }
-            } else {
-              consecutiveSpeechMs = (consecutiveSpeechMs - frameMs / 2).coerceAtLeast(0L)
+            if (completedUtterance != null) {
+              onUtteranceCaptured(completedUtterance)
             }
           }
         } catch (e: Throwable) {
           if (running.get() && activeSessionId == mySession) {
-            onHardwareError(e.localizedMessage ?: "মাইক্রোফোন লুপে ত্রুটি হয়েছে।")
+            val err = e.localizedMessage ?: "মাইক্রোফোন লুপে ত্রুটি হয়েছে।"
+            publishHealth(
+              lastCaptureHealth.copy(
+                isCapturing = false,
+                readErrorCount = readErrors,
+                zeroLengthReadCount = zeroReads,
+                lastError = err,
+              )
+            )
+            VoicePipelineDiagnostics.record(VoicePipelineState.VOICE_PIPELINE_ERROR, "AudioRecord loop error: $err")
+            onHardwareError(err)
           }
         } finally {
-          if (!endedBySpeechHandoff && activeSessionId == mySession) {
+          if (activeSessionId == mySession) {
             stopInternal(expectedSessionId = mySession)
+            publishHealth(lastCaptureHealth.copy(isCapturing = false))
             onHardwareStateChanged(false)
           }
         }
@@ -193,12 +365,31 @@ class LocalAudioWakeEngine(
     return true
   }
 
+  private fun publishHealth(health: CaptureHealthSnapshot) {
+    lastCaptureHealth = health
+    lastHealthPublishMs = System.currentTimeMillis()
+    VoicePipelineDiagnostics.updateCaptureHealth(health)
+  }
+
+  private fun publishHealthThrottled(health: CaptureHealthSnapshot) {
+    val now = System.currentTimeMillis()
+    if (now - lastHealthPublishMs >= HEALTH_PUBLISH_INTERVAL_MS) {
+      publishHealth(health)
+    } else {
+      lastCaptureHealth = health
+    }
+  }
+
   fun stop() {
     val prevSession = activeSessionId
     activeSessionId = sessionCounter.incrementAndGet()
     val job = captureJob
     captureJob = null
+    synchronized(assemblerLock) {
+      utteranceAssembler.reset()
+    }
     stopInternal(expectedSessionId = prevSession, force = true)
+    publishHealth(lastCaptureHealth.copy(isCapturing = false))
     job?.cancel()
   }
 
@@ -222,12 +413,19 @@ class LocalAudioWakeEngine(
   }
 
   companion object {
-    private const val SAMPLE_RATE_HZ = 16_000
+    const val SAMPLE_RATE_HZ = 16_000
+    const val PRE_ROLL_MS = PcmPreRollUtteranceAssembler.DEFAULT_PRE_ROLL_MS
+    const val END_SILENCE_MS = PcmPreRollUtteranceAssembler.DEFAULT_END_SILENCE_MS
+    const val MAX_UTTERANCE_MS = PcmPreRollUtteranceAssembler.DEFAULT_MAX_UTTERANCE_MS
+    const val MIN_VOICED_MS = PcmPreRollUtteranceAssembler.DEFAULT_MIN_VOICED_MS
     private const val FRAME_SAMPLES = 1024 // ~64ms per analysis window
-    private const val TRIGGER_HOLD_MS = 260L
-    private const val ECHO_TAIL_SUPPRESSION_MS = 420L
-    private const val SPEECH_TO_NOISE_RATIO = 2.65
-    private const val MIN_SPEECH_RMS = 650.0
+    private const val TRIGGER_HOLD_MS = PcmPreRollUtteranceAssembler.DEFAULT_TRIGGER_HOLD_MS
+    private const val ECHO_TAIL_SUPPRESSION_MS = 650L
+    private const val SPEECH_TO_NOISE_RATIO = 3.0
+    private const val MIN_SPEECH_RMS = 950.0
+    private const val SILENT_FRAME_RMS = 15.0
+    private const val SILENT_FRAMES_THRESHOLD = 45L // ~2.9s pure digital silence
+    private const val HEALTH_PUBLISH_INTERVAL_MS = 750L
     private const val MAX_CONSECUTIVE_READ_ERRORS = 5
 
     data class FrameMetrics(
@@ -260,7 +458,7 @@ class LocalAudioWakeEngine(
      */
     fun isSpeechLikeFrame(metrics: FrameMetrics, thresholdRms: Double): Boolean {
       if (metrics.rms < thresholdRms) return false
-      // Typical voiced/unvoiced speech ZCR at 16kHz lies comfortably in 0.02..0.38
+      // Typical voiced/unvoiced speech ZCR at 16kHz lies comfortably in 0.02..0.42
       return abs(metrics.zeroCrossingRate) in 0.02..0.42
     }
   }

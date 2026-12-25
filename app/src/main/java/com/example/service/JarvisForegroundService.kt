@@ -28,6 +28,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
+import com.example.audio.AudioTranscriptionResult
+import com.example.audio.CapturedPcmUtterance
+import com.example.audio.GeminiAudioTranscriber
 import com.example.audio.JarvisSpeechEngine
 import com.example.model.AssistantAlias
 import com.example.model.SpeechLanguageMode
@@ -42,6 +45,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 enum class MicrophoneUiState(val label: String, val bnLabel: String) {
@@ -78,17 +82,16 @@ enum class ErrorRecoveryAction {
 /**
  * True Always-Listening Android Microphone Foreground Service (`foregroundServiceType="microphone"`).
  *
- * Cycle:
- * LocalAudioWakeEngine (AudioRecord VAD, 100% offline)
- *   -> releases AudioRecord (single-session lock)
- *   -> Android SpeechRecognizer (bn-BD / en-US)
- *   -> emits recognized utterance on [recognizedCommands]
- *   -> pauses while JARVIS speaks (echo suppression + acoustic tail)
- *   -> automatically resumes local VAD listening until user taps MICROPHONE OFF,
- *      taps STOP in the persistent notification, or gives a supported stop voice command.
+ * Zero-loss Continuous Architecture:
+ * LocalAudioWakeEngine (SINGLE continuous AudioRecord 16kHz + 1000ms RAM pre-roll ring buffer)
+ *   -> captures complete utterance WAV (pre-roll + speech + trailing silence) WITHOUT stopping AudioRecord
+ *   -> GeminiAudioTranscriber (Firebase AI Logic multimodal audio/wav STT; bn-BD / en-US / mixed)
+ *   -> WakeWordVerificationEngine (when in wake-word mode)
+ *   -> emits complete verbatim transcript on [recognizedCommands]
+ *   -> pauses transcription & clears pre-roll while Aoede speaks (Echo Guard + 650ms acoustic tail)
+ *   -> continues uninterrupted on the same AudioRecord session until user taps OFF.
  *
- * Never fakes active microphone status: [liveMicActive] reflects real hardware capture state only,
- * and [micUiState] NEVER reports LISTENING when [liveMicActive] is false.
+ * Eliminates BOTH lost opening words AND Android SpeechRecognizer start/error beep loops.
  */
 class JarvisForegroundService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -96,6 +99,7 @@ class JarvisForegroundService : Service() {
 
   private lateinit var wakeEngine: LocalAudioWakeEngine
   private lateinit var speechEngine: JarvisSpeechEngine
+  private lateinit var audioTranscriber: GeminiAudioTranscriber
   private var connectivityManager: ConnectivityManager? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var batteryReceiver: BroadcastReceiver? = null
@@ -107,6 +111,9 @@ class JarvisForegroundService : Service() {
   @Volatile private var recognizingNow = false
   @Volatile private var activeLanguageMode = SpeechLanguageMode.BENGALI
   @Volatile private var recoveryAttempt = 0
+  @Volatile private var awaitingFollowUpCommandUntilMs = 0L
+  @Volatile private var nextAllowedTranscribeAtMs = 0L
+  private var transcriptionJob: kotlinx.coroutines.Job? = null
   private var transitionJob: kotlinx.coroutines.Job? = null
 
   private fun cancelPendingTransitions() {
@@ -129,23 +136,24 @@ class JarvisForegroundService : Service() {
     super.onCreate()
     wakeEngine = LocalAudioWakeEngine(this)
     speechEngine = JarvisSpeechEngine(this)
+    audioTranscriber = GeminiAudioTranscriber()
     audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     createNotificationChannel()
     registerNetworkObserver()
     registerBatteryObserver()
 
-    // Mirror echo-suppression changes immediately inside the active VAD engine
+    // Mirror echo-suppression changes immediately inside the active VAD engine (skip initial default emission)
     serviceScope.launch {
-      _assistantSpeakingGuard.collect { speaking ->
+      _assistantSpeakingGuard.drop(1).collect { speaking ->
         wakeEngine.setAssistantSpeaking(speaking)
         if (_isRunning.value) {
           if (speaking) {
             cancelPendingTransitions()
-            if (recognizingNow) {
-              speechEngine.stopListening()
-              recognizingNow = false
-              abandonAudioFocus()
-            }
+            transcriptionJob?.cancel()
+            transcriptionJob = null
+            recognizingNow = false
+            speechEngine.stopListening()
+            abandonAudioFocus()
             _listeningState.value = BackgroundListeningState.PAUSED_ECHO_GUARD
             publishMicUiState()
             refreshNotification()
@@ -154,11 +162,18 @@ class JarvisForegroundService : Service() {
               pauseForLowBattery()
             } else if (!_hasInternet.value) {
               pauseForNoInternet()
+            } else if (wakeEngine.isHardwareCapturing) {
+              // Exact same AudioRecord capture session is still alive — resume cleanly without restart!
+              _liveMicActive.value = true
+              _listeningState.value = BackgroundListeningState.LISTENING_VAD
+              publishMicUiState()
+              refreshNotification()
             } else {
-              // Delay briefly for speaker reverb tail before resuming VAD (single tracked job)
+              // Delay briefly for speaker reverb tail before resuming capture (single tracked job)
               scheduleTransition(ECHO_RESUME_DELAY_MS) {
                 if (!_assistantSpeakingGuard.value && !_externalMicInUse.value && !recognizingNow &&
-                  _hasInternet.value && !_isLowBatteryPaused.value && _userMicPreferenceOn.value
+                  _hasInternet.value && !_isLowBatteryPaused.value && _userMicPreferenceOn.value &&
+                  !wakeEngine.isHardwareCapturing
                 ) {
                   beginLocalVadLoop()
                 }
@@ -171,9 +186,9 @@ class JarvisForegroundService : Service() {
       }
     }
 
-    // Mirror AI/action processing state honestly on notification and UI state
+    // Mirror AI/action processing state honestly on notification and UI state (skip initial default emission)
     serviceScope.launch {
-      _processingActive.collect {
+      _processingActive.drop(1).collect {
         publishMicUiState()
         if (_isRunning.value) {
           refreshNotification()
@@ -181,12 +196,14 @@ class JarvisForegroundService : Service() {
       }
     }
 
-    // Yield hardware mic cleanly when the user taps a manual in-app voice action
+    // Yield hardware mic cleanly when the user taps a manual in-app voice action (skip initial default emission)
     serviceScope.launch {
-      _externalMicInUse.collect { inUse ->
+      _externalMicInUse.drop(1).collect { inUse ->
         if (!_isRunning.value) return@collect
         if (inUse) {
           cancelPendingTransitions()
+          transcriptionJob?.cancel()
+          transcriptionJob = null
           wakeEngine.stop()
           if (recognizingNow) {
             speechEngine.stopListening()
@@ -361,6 +378,8 @@ class JarvisForegroundService : Service() {
 
   private fun pauseForNoInternet() {
     cancelPendingTransitions()
+    transcriptionJob?.cancel()
+    transcriptionJob = null
     recoveryAttempt = 0
     wakeEngine.stop()
     if (recognizingNow) {
@@ -381,6 +400,8 @@ class JarvisForegroundService : Service() {
 
   private fun pauseForLowBattery() {
     cancelPendingTransitions()
+    transcriptionJob?.cancel()
+    transcriptionJob = null
     recoveryAttempt = 0
     _isLowBatteryPaused.value = true
     wakeEngine.stop()
@@ -570,14 +591,13 @@ class JarvisForegroundService : Service() {
             _liveMicDb.value = db
           }
         },
-        onSpeechDetected = {
+        onUtteranceCaptured = { utterance ->
           mainHandler.post {
             if (!userStopped && _isRunning.value && _userMicPreferenceOn.value &&
               _hasInternet.value && !_isLowBatteryPaused.value &&
               !_assistantSpeakingGuard.value && !_externalMicInUse.value
             ) {
-              val needWake = _operatingMode.value.requiresWakeWord && !_continuousCommandMode.value
-              runSingleRecognitionTurn(verifyWakeWord = needWake)
+              transcribeAndRouteUtterance(utterance)
             }
           }
         },
@@ -645,145 +665,132 @@ class JarvisForegroundService : Service() {
     }
   }
 
-  private fun runSingleRecognitionTurn(verifyWakeWord: Boolean) {
+  private fun transcribeAndRouteUtterance(utterance: CapturedPcmUtterance) {
+    val now = System.currentTimeMillis()
     if (userStopped || !_userMicPreferenceOn.value || !_hasInternet.value || _isLowBatteryPaused.value ||
-      recognizingNow || _assistantSpeakingGuard.value || _externalMicInUse.value
+      _assistantSpeakingGuard.value || _externalMicInUse.value
     ) return
+    if (now < nextAllowedTranscribeAtMs) {
+      VoicePipelineDiagnostics.record(
+        VoicePipelineState.VOICE_PIPELINE_ERROR,
+        "STT cooldown active; skipped utterance (${utterance.totalDurationMs}ms).",
+      )
+      return
+    }
+    if (recognizingNow) {
+      VoicePipelineDiagnostics.record(
+        VoicePipelineState.VOICE_PIPELINE_ERROR,
+        "STT busy; skipped overlapping utterance (${utterance.totalDurationMs}ms).",
+      )
+      return
+    }
+
+    val verifyWakeWord =
+      _operatingMode.value.requiresWakeWord &&
+        !_continuousCommandMode.value &&
+        now > awaitingFollowUpCommandUntilMs
+
     recognizingNow = true
-    // Keep liveMicActive false until SpeechRecognizer.onReadyForSpeech actually opens hardware capture.
-    _liveMicActive.value = false
     _listeningState.value =
       if (verifyWakeWord) BackgroundListeningState.VERIFYING_WAKE_WORD
       else BackgroundListeningState.RECOGNIZING
     publishMicUiState()
     refreshNotification()
-    requestShortAudioFocus()
 
-    speechEngine.startListening(
-      languageMode = activeLanguageMode,
-      preferOffline = verifyWakeWord,
-      onReady = {
-        recoveryAttempt = 0
-        _liveMicActive.value = true
-        _listeningState.value =
-          if (verifyWakeWord) BackgroundListeningState.VERIFYING_WAKE_WORD
-          else BackgroundListeningState.RECOGNIZING
-        publishMicUiState()
-        refreshNotification()
-      },
-      onAudioLevel = { sample ->
-        _liveMicAmplitude.value = sample.normalizedLevel
-        _liveMicDb.value = sample.decibels
-      },
-      onPartialText = { partial ->
-        _lastPartialText.value = partial
-      },
-      onFinalText = { finalText ->
-        abandonAudioFocus()
-        recognizingNow = false
-        _lastPartialText.value = ""
-        _liveMicAmplitude.value = 0f
-        serviceScope.launch {
-          _recognizedCommands.emit(finalText)
-        }
-        scheduleVadResume(delayMs = 950L)
-      },
-      onResultsWithConfidence = { candidates, scores ->
-        abandonAudioFocus()
-        recognizingNow = false
-        _lastPartialText.value = ""
-        _liveMicAmplitude.value = 0f
-        if (!verifyWakeWord) {
-          val best = JarvisSpeechEngine.pickBestRecognitionCandidate(candidates, activeLanguageMode)
-          if (best.isNotEmpty()) {
-            serviceScope.launch { _recognizedCommands.emit(best) }
-          }
-          scheduleVadResume(delayMs = 950L)
-          return@startListening
-        }
-
-        when (
-          val verdict =
-            WakeWordVerificationEngine.verify(
-              candidates = candidates,
-              confidenceScores = scores,
-              aliases = _activeAliases.value,
-              minConfidence = _wakeWordConfidenceThreshold.value,
+    transcriptionJob?.cancel()
+    transcriptionJob =
+      serviceScope.launch {
+        try {
+          val result =
+            audioTranscriber.transcribe(
+              wavBytes = utterance.wavBytes,
+              languageMode = activeLanguageMode,
+              preRollMs = (utterance.preRollSampleCount * 1000L) / utterance.sampleRateHz,
             )
-        ) {
-          is WakeWordVerificationResult.Verified -> {
-            _wakeEventsCount.value = _wakeEventsCount.value + 1
-            _lastWakeNote.value =
-              "Wake Verified: '${verdict.triggeredName}' (${(verdict.confidence * 100).toInt()}%${if (verdict.usedHeuristicScore) " heuristic" else ""})"
-            if (verdict.remainingCommand.isNotBlank()) {
-              serviceScope.launch {
-                _recognizedCommands.emit("${verdict.triggeredName} ${verdict.remainingCommand}")
-              }
-              scheduleVadResume(delayMs = 950L)
-            } else {
-              // User said only "JARVIS" — immediately capture the actual command without double wake word!
-              scheduleTransition(180L) {
-                if (!_assistantSpeakingGuard.value && !_externalMicInUse.value) {
-                  runSingleRecognitionTurn(verifyWakeWord = false)
+          if (userStopped || !_isRunning.value || _assistantSpeakingGuard.value) {
+            return@launch
+          }
+          when (result) {
+            is AudioTranscriptionResult.Success -> {
+              recoveryAttempt = 0
+              val decision =
+                evaluateTranscriptForEmit(
+                  transcript = result.transcript,
+                  verifyWakeWord = verifyWakeWord,
+                  aliases = _activeAliases.value,
+                  minConfidence = _wakeWordConfidenceThreshold.value,
+                )
+              when (decision) {
+                is TranscriptRouteDecision.EmitCommand -> {
+                  awaitingFollowUpCommandUntilMs = 0L
+                  if (decision.wakeVerifiedCountDelta > 0) {
+                    _wakeEventsCount.value = _wakeEventsCount.value + decision.wakeVerifiedCountDelta
+                    _lastWakeNote.value = decision.note
+                  }
+                  VoicePipelineDiagnostics.record(
+                    VoicePipelineState.TRANSCRIPT_RECEIVED,
+                    "pcm_stt(${utterance.preRollSampleCount}pr+${utterance.pcmSampleCount}s): ${decision.commandText}",
+                  )
+                  _recognizedCommands.emit(decision.commandText)
+                }
+                is TranscriptRouteDecision.AwaitFollowUpCommand -> {
+                  _wakeEventsCount.value = _wakeEventsCount.value + 1
+                  awaitingFollowUpCommandUntilMs = System.currentTimeMillis() + FOLLOW_UP_WINDOW_MS
+                  _lastWakeNote.value = decision.note
+                  VoicePipelineDiagnostics.record(
+                    VoicePipelineState.TRANSCRIPT_RECEIVED,
+                    "pcm_wake_only: ${decision.triggeredName}",
+                  )
+                }
+                is TranscriptRouteDecision.Rejected -> {
+                  _lastWakeNote.value = decision.note
+                  VoicePipelineDiagnostics.record(
+                    VoicePipelineState.VOICE_PIPELINE_ERROR,
+                    decision.note,
+                  )
+                  nextAllowedTranscribeAtMs = System.currentTimeMillis() + NO_WAKE_COOLDOWN_MS
                 }
               }
             }
-          }
-          is WakeWordVerificationResult.RejectedLowConfidence -> {
-            _lastWakeNote.value =
-              "False Wake Blocked: '${verdict.candidateText}' (${(verdict.confidence * 100).toInt()}% < ${(verdict.threshold * 100).toInt()}%)"
-            scheduleVadResume(delayMs = 260L)
-          }
-          is WakeWordVerificationResult.NoWakeWord -> {
-            if (verdict.heardText.isNotBlank()) {
-              _lastWakeNote.value = "Ignored non-wake speech (Wake Word required)."
+            is AudioTranscriptionResult.EmptySpeech -> {
+              VoicePipelineDiagnostics.record(
+                VoicePipelineState.VOICE_PIPELINE_ERROR,
+                "Empty/unintelligible speech (${utterance.totalDurationMs}ms, preRoll=${utterance.preRollSampleCount} samples).",
+              )
+              nextAllowedTranscribeAtMs = System.currentTimeMillis() + NO_MATCH_COOLDOWN_MS
             }
-            scheduleVadResume(delayMs = 260L)
-          }
-        }
-      },
-      onError = { message, isNoMatch ->
-        abandonAudioFocus()
-        recognizingNow = false
-        _liveMicActive.value = false
-        _lastPartialText.value = ""
-        _liveMicAmplitude.value = 0f
-        val hasMicPerm =
-          ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        when (
-          decideErrorRecoveryAction(
-            isNoMatch = isNoMatch,
-            isNetworkError = isNetworkConnectivityError(message),
-            hasMicPermission = hasMicPerm,
-          )
-        ) {
-          ErrorRecoveryAction.RESUME_VAD_AFTER_SILENCE -> {
-            recoveryAttempt = 0
-            if (!_hasInternet.value) {
-              pauseForNoInternet()
-            } else if (shouldResumeAfterSilence(wakeEngine.isHardwareCapturing, recognizingNow)) {
-              scheduleVadResume(delayMs = 320L)
+            is AudioTranscriptionResult.Failed -> {
+              _lastError.value = result.errorMessage
+              VoicePipelineDiagnostics.record(
+                VoicePipelineState.VOICE_PIPELINE_ERROR,
+                "STT failed [${result.reasonCode}]: ${result.errorMessage}",
+              )
+              if (result.isNetworkError) {
+                _hasInternet.value = false
+                pauseForNoInternet()
+              } else {
+                nextAllowedTranscribeAtMs = System.currentTimeMillis() + BUSY_ERROR_BACKOFF_MS
+              }
             }
           }
-          ErrorRecoveryAction.PAUSE_FOR_NO_INTERNET -> {
-            _hasInternet.value = false
-            pauseForNoInternet()
-          }
-          ErrorRecoveryAction.PERMISSION_REQUIRED -> {
-            _lastError.value = message
-            _listeningState.value = BackgroundListeningState.PERMISSION_REQUIRED
-            _lastServiceReason.value = "Microphone permission missing or revoked."
+        } finally {
+          recognizingNow = false
+          if (!userStopped && _isRunning.value) {
+            if (_assistantSpeakingGuard.value) {
+              _listeningState.value = BackgroundListeningState.PAUSED_ECHO_GUARD
+            } else if (_isLowBatteryPaused.value) {
+              _listeningState.value = BackgroundListeningState.PAUSED_LOW_BATTERY
+            } else if (!_hasInternet.value) {
+              _listeningState.value = BackgroundListeningState.PAUSED_NO_INTERNET
+            } else if (wakeEngine.isHardwareCapturing) {
+              _liveMicActive.value = true
+              _listeningState.value = BackgroundListeningState.LISTENING_VAD
+            }
             publishMicUiState()
             refreshNotification()
           }
-          ErrorRecoveryAction.RECONNECT_WITH_BACKOFF -> {
-            _lastError.value = message
-            scheduleControlledRecovery(message)
-          }
         }
-      },
-    )
+      }
   }
 
   private fun scheduleVadResume(delayMs: Long) {
@@ -807,8 +814,12 @@ class JarvisForegroundService : Service() {
     _userMicPreferenceOn.value = false
     _isLowBatteryPaused.value = false
     recognizingNow = false
+    awaitingFollowUpCommandUntilMs = 0L
+    nextAllowedTranscribeAtMs = 0L
     recoveryAttempt = 0
     cancelPendingTransitions()
+    transcriptionJob?.cancel()
+    transcriptionJob = null
     wakeEngine.stop()
     speechEngine.stopListening()
     abandonAudioFocus()
@@ -859,7 +870,11 @@ class JarvisForegroundService : Service() {
     val wasUnexpected = !userStopped && _isRunning.value
     userStopped = true
     recognizingNow = false
+    awaitingFollowUpCommandUntilMs = 0L
+    nextAllowedTranscribeAtMs = 0L
     cancelPendingTransitions()
+    transcriptionJob?.cancel()
+    transcriptionJob = null
     wakeEngine.stop()
     speechEngine.release()
     abandonAudioFocus()
@@ -1160,8 +1175,13 @@ class JarvisForegroundService : Service() {
     const val EXTRA_STOP_SEQ = "extra_stop_seq"
     const val NOTIFICATION_STOP_SEQ = -1L
 
-    private const val ECHO_RESUME_DELAY_MS = 450L
-    private const val IN_APP_YIELD_RESUME_DELAY_MS = 350L
+    private const val ECHO_RESUME_DELAY_MS = 650L
+    private const val IN_APP_YIELD_RESUME_DELAY_MS = 450L
+    const val AFTER_COMMAND_RESUME_MS = 1100L
+    const val NO_WAKE_COOLDOWN_MS = 1200L
+    const val NO_MATCH_COOLDOWN_MS = 1400L
+    const val BUSY_ERROR_BACKOFF_MS = 1800L
+    const val FOLLOW_UP_WINDOW_MS = 10_000L
 
     private val commandSequence = java.util.concurrent.atomic.AtomicLong(0L)
     private val latestStartSeq = java.util.concurrent.atomic.AtomicLong(0L)
@@ -1281,6 +1301,89 @@ class JarvisForegroundService : Service() {
 
     fun shouldResumeAfterSilence(isHardwareCapturing: Boolean, isRecognizing: Boolean): Boolean =
       !isHardwareCapturing && !isRecognizing
+
+    sealed class TranscriptRouteDecision {
+      data class EmitCommand(
+        val commandText: String,
+        val wakeVerifiedCountDelta: Int = 0,
+        val note: String? = null,
+      ) : TranscriptRouteDecision()
+
+      data class AwaitFollowUpCommand(
+        val triggeredName: String,
+        val note: String,
+      ) : TranscriptRouteDecision()
+
+      data class Rejected(val note: String) : TranscriptRouteDecision()
+    }
+
+    fun evaluateTranscriptForEmit(
+      transcript: String,
+      verifyWakeWord: Boolean,
+      aliases: List<AssistantAlias>,
+      minConfidence: Float,
+    ): TranscriptRouteDecision {
+      val clean = transcript.trim()
+      if (clean.isBlank()) {
+        return TranscriptRouteDecision.Rejected("Empty transcript ignored.")
+      }
+      if (!verifyWakeWord) {
+        return TranscriptRouteDecision.EmitCommand(commandText = clean)
+      }
+      return when (
+        val verdict =
+          WakeWordVerificationEngine.verify(
+            candidates = listOf(clean),
+            confidenceScores = null,
+            aliases = aliases,
+            minConfidence = minConfidence,
+          )
+      ) {
+        is WakeWordVerificationResult.Verified -> {
+          val note =
+            "Wake Verified: '${verdict.triggeredName}' (${(verdict.confidence * 100).toInt()}%${if (verdict.usedHeuristicScore) " heuristic" else ""})"
+          if (verdict.remainingCommand.isNotBlank()) {
+            TranscriptRouteDecision.EmitCommand(
+              commandText = "${verdict.triggeredName} ${verdict.remainingCommand}",
+              wakeVerifiedCountDelta = 1,
+              note = note,
+            )
+          } else {
+            TranscriptRouteDecision.AwaitFollowUpCommand(
+              triggeredName = verdict.triggeredName,
+              note = "$note — waiting for command",
+            )
+          }
+        }
+        is WakeWordVerificationResult.RejectedLowConfidence ->
+          TranscriptRouteDecision.Rejected(
+            "False Wake Blocked: '${verdict.candidateText}' (${(verdict.confidence * 100).toInt()}% < ${(verdict.threshold * 100).toInt()}%)",
+          )
+        is WakeWordVerificationResult.NoWakeWord ->
+          TranscriptRouteDecision.Rejected("Ignored non-wake speech (Wake Word required): '${verdict.heardText}'")
+      }
+    }
+
+    fun computeRecognitionCooldownMs(
+      isNoMatch: Boolean,
+      isBusyOrLangError: Boolean,
+      defaultDelayMs: Long,
+    ): Long =
+      when {
+        isBusyOrLangError -> BUSY_ERROR_BACKOFF_MS.coerceAtLeast(defaultDelayMs)
+        isNoMatch -> NO_MATCH_COOLDOWN_MS.coerceAtLeast(defaultDelayMs)
+        else -> defaultDelayMs.coerceAtLeast(AFTER_COMMAND_RESUME_MS)
+      }
+
+    internal fun isBusyOrLanguageUnavailableError(message: String): Boolean {
+      val lower = message.lowercase()
+      return "busy" in lower ||
+        "ব্যস্ত" in lower ||
+        "language" in lower ||
+        "ভাষা" in lower ||
+        "disconnected" in lower ||
+        "বিচ্ছিন্ন" in lower
+    }
 
     fun decideErrorRecoveryAction(
       isNoMatch: Boolean,

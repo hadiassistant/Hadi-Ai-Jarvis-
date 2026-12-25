@@ -9,6 +9,7 @@ import com.example.model.DiagnosticHealthStatus
 import com.example.model.DiagnosticReport
 import com.example.model.ShowroomUiState
 import com.example.service.JarvisForegroundService
+import com.example.service.VoicePipelineDiagnostics
 import com.example.telemetry.AndroidDeviceTelemetryReader
 import com.example.voice.VoiceSystemCoordinator
 import com.google.firebase.FirebaseApp
@@ -162,7 +163,7 @@ object SelfDiagnosticEngine {
         bnTitle = "ইকো গার্ড ও সিঙ্গেল মাইক লক",
         status = DiagnosticHealthStatus.OK,
         detail =
-          "সক্রিয় • জার্ভিস বলার সময় মাইক স্বয়ংক্রিয়ভাবে বিরতিতে যায় (বর্তমান অবস্থা: ${if (echoPaused) "পজড" else "রেডি"}) এবং AudioRecord ও SpeechRecognizer কখনো একসাথে চলে না।",
+          "সক্রিয় • জার্ভিস বলার সময় প্রি-রোল বাফার ক্লিয়ার ও ট্রান্সক্রিপশন বিরতিতে যায় (অবস্থা: ${if (echoPaused) "পজড" else "রেডি"}); একটিমাত্র AudioRecord সেশন চালু থাকে (SpeechRecognizer বিঁপ-লুপ বন্ধ)।",
       )
     )
 
@@ -174,11 +175,11 @@ object SelfDiagnosticEngine {
     items.add(
       DiagnosticCheckResult(
         id = "wake_word",
-        title = "Wake Word & Local VAD",
-        bnTitle = "ওয়েক-ওয়ার্ড ও লোকাল VAD",
+        title = "Wake Word & Continuous Pre-Roll VAD",
+        bnTitle = "ওয়েক-ওয়ার্ড ও প্রি-রোল VAD",
         status = DiagnosticHealthStatus.OK,
         detail =
-          "মোড: ${curMode.bnLabel} • থ্রেশহোল্ড: $thrPct% • মূল নাম 'JARVIS' + ${enabledAliases}টি এলিয়াস। (${wakeNote ?: "VAD প্রি-গেট + অফলাইন SpeechRecognizer যাচাই; আলাদা neural .onnx KWS মডেল বান্ডল করা হয়নি।"})",
+          "মোড: ${curMode.bnLabel} • থ্রেশহোল্ড: $thrPct% • মূল নাম 'JARVIS' + ${enabledAliases}টি এলিয়াস। (${wakeNote ?: "Continuous 16kHz AudioRecord + 1000ms প্রি-রোল রিং বাফার → Firebase AI Multimodal STT; প্রথম শব্দ কাটে না।"})",
       )
     )
 
@@ -257,16 +258,20 @@ object SelfDiagnosticEngine {
       )
     )
 
-    // 9. Speech Recognition (STT Input Only)
+    // 9. Speech Recognition (Continuous PCM Pre-Roll + Firebase AI Multimodal STT)
     items.add(
       DiagnosticCheckResult(
         id = "stt",
-        title = "Speech Recognition (bn-BD STT)",
-        bnTitle = "স্পিচ রেকগনিশন (ইনপুট)",
-        status = if (state.speechRecognitionAvailable) DiagnosticHealthStatus.OK else DiagnosticHealthStatus.ERROR,
+        title = "Speech Recognition (Zero-Loss PCM → Gemini STT)",
+        bnTitle = "স্পিচ রেকগনিশন (জিরো-লস PCM STT)",
+        status =
+          when {
+            !state.micPermissionGranted -> DiagnosticHealthStatus.ERROR
+            !telemetry.networkConnected -> DiagnosticHealthStatus.WARNING
+            else -> DiagnosticHealthStatus.OK
+          },
         detail =
-          if (state.speechRecognitionAvailable) "Android SpeechRecognitionService পাওয়া গেছে (bn-BD / en-US ইনপুট)।"
-          else "এই ডিভাইসে স্পিচ রেকগনিশন সেবা অনুপলব্ধ।",
+          "ব্যাকগ্রাউন্ড: Continuous AudioRecord 16kHz + 1000ms Pre-Roll → Firebase AI (${com.example.audio.STT_PRIMARY_MODEL_ID} / ${com.example.audio.STT_FALLBACK_MODEL_ID}, bn-BD/en-US/mixed)। ম্যানুয়াল Android STT: ${if (state.speechRecognitionAvailable) "উপলব্ধ" else "অনুপলব্ধ"}।",
       )
     )
 
@@ -405,6 +410,43 @@ object SelfDiagnosticEngine {
         status = if (availGb >= 2f && permsOk) DiagnosticHealthStatus.OK else DiagnosticHealthStatus.WARNING,
         detail =
           "${availGb.toInt()} GB খালি • Mic=${if (state.micPermissionGranted) "ON" else "OFF"}, NotifPost=${if (telemetry.postNotificationsGranted) "ON" else "OFF"}, Contacts=${if (telemetry.contactsPermissionGranted) "ON" else "OFF"}, SMS=${if (telemetry.readSmsGranted) "READ" else "OFF"}/${if (telemetry.sendSmsGranted) "SEND" else "OFF"}",
+      )
+    )
+
+    // 17. End-to-End Voice Pipeline Diagnostics
+    val pipeSnap = VoicePipelineDiagnostics.snapshot.value
+    val pipeStatus =
+      when {
+        pipeSnap.lastError != null -> DiagnosticHealthStatus.WARNING
+        pipeSnap.captureHealth.isCapturing && !pipeSnap.captureHealth.silentInputDetected ->
+          DiagnosticHealthStatus.OK
+        pipeSnap.currentStage != null -> DiagnosticHealthStatus.OK
+        else -> DiagnosticHealthStatus.UNCONFIGURED
+      }
+    items.add(
+      DiagnosticCheckResult(
+        id = "voice_pipeline",
+        title = "Voice Pipeline Health",
+        bnTitle = "ভয়েস পাইপলাইন ডায়াগনস্টিকস",
+        status = pipeStatus,
+        detail = buildString {
+          append("Stage=")
+          append(pipeSnap.currentStage?.name ?: "IDLE")
+          append(" • ")
+          append(pipeSnap.captureHealth.toReadableSummary())
+          if (pipeSnap.lastTranscript.isNotBlank()) {
+            append(" • Transcript=")
+            append(pipeSnap.lastTranscript.take(60))
+          }
+          if (pipeSnap.lastRoutingDestination.isNotBlank()) {
+            append(" • Route=")
+            append(pipeSnap.lastRoutingDestination.take(60))
+          }
+          if (!pipeSnap.lastError.isNullOrBlank()) {
+            append(" • LastErr=")
+            append(pipeSnap.lastError.take(80))
+          }
+        },
       )
     )
 

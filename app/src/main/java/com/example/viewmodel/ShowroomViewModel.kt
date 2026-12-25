@@ -53,6 +53,8 @@ import com.example.service.JarvisForegroundService
 import com.example.service.JarvisNotificationListenerService
 import com.example.service.ListeningOperatingMode
 import com.example.service.MicrophoneUiState
+import com.example.service.VoicePipelineDiagnostics
+import com.example.service.VoicePipelineState
 import com.example.telemetry.AndroidDeviceTelemetryReader
 import com.example.voice.VoiceSystemCoordinator
 import kotlinx.coroutines.CancellationException
@@ -1481,7 +1483,15 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
   fun submitUserCommand(rawText: String, fromVoice: Boolean = false) {
     val text = rawText.trim()
-    if (text.isBlank() || _uiState.value.aiLoading) return
+    if (text.isBlank()) return
+    if (_uiState.value.aiLoading) {
+      VoicePipelineDiagnostics.record(
+        VoicePipelineState.VOICE_PIPELINE_ERROR,
+        "Request busy (aiLoading=true); could not process: $text",
+      )
+      _uiState.update { it.copy(micStatusMessage = "আগের প্রশ্নের উত্তর তৈরি হচ্ছে — একটু অপেক্ষা করে আবার বলুন।") }
+      return
+    }
     val nowMs = System.currentTimeMillis()
     val normalizedDuplicateKey = text.lowercase()
     if (normalizedDuplicateKey == lastSubmittedCommand && (nowMs - lastSubmittedAtMs) < 1500L) {
@@ -1489,6 +1499,17 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     }
     lastSubmittedCommand = normalizedDuplicateKey
     lastSubmittedAtMs = nowMs
+
+    val lastEvent = VoicePipelineDiagnostics.snapshot.value.recentEvents.lastOrNull()
+    val alreadyLoggedSameTranscript =
+      lastEvent?.stage == VoicePipelineState.TRANSCRIPT_RECEIVED &&
+        lastEvent.detail.endsWith(text)
+    if (!alreadyLoggedSameTranscript) {
+      VoicePipelineDiagnostics.record(
+        VoicePipelineState.TRANSCRIPT_RECEIVED,
+        "${if (fromVoice) "voice" else "text"}: $text",
+      )
+    }
 
     // Refresh genuine Android hardware/permission snapshot synchronously before routing
     val freshTelemetry = AndroidDeviceTelemetryReader.readSnapshot(getApplication())
@@ -1518,6 +1539,10 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     // 0.5 Dynamic Aliases, Response Mode, Language, Memory, Listening & "Nothing needed" intents
     val controlIntent = DynamicAliasEngine.parseControlIntent(effectiveUserText)
     if (controlIntent != AliasCommandIntent.None) {
+      VoicePipelineDiagnostics.record(
+        VoicePipelineState.INTENT_ROUTED,
+        "CONTROL_INTENT: ${controlIntent::class.simpleName}",
+      )
       val controlReply = handleControlIntent(controlIntent, timeStr, preferBengali)
       if (controlReply != null) {
         val replyMsg =
@@ -1560,6 +1585,14 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         ownPackageName = ownPkg,
       )
     if (!isOnline || !cloudAiAllowed || localDecision.handledLocally) {
+      val localRoute =
+        when {
+          localDecision.handledLocally ->
+            "LOCAL_COMMAND: ${localDecision.actions.firstOrNull()?.type?.name ?: "REPLY"}"
+          !cloudAiAllowed -> "CLOUD_AI_DISABLED"
+          else -> "OFFLINE_LOCAL"
+        }
+      VoicePipelineDiagnostics.record(VoicePipelineState.INTENT_ROUTED, localRoute)
       conversationContext = localDecision.updatedContext
       val effectiveReply =
         if (!localDecision.handledLocally && !cloudAiAllowed) {
@@ -1679,12 +1712,17 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         )
       )
     }
+    VoicePipelineDiagnostics.record(VoicePipelineState.INTENT_ROUTED, "GEMINI_AI: $text")
     JarvisForegroundService.setProcessingState(true)
     focusTabToFront(ShowroomScreenId.AI_PROCESSING)
 
     viewModelScope.launch {
       try {
         val snap = _uiState.value
+        VoicePipelineDiagnostics.record(
+          VoicePipelineState.GEMINI_REQUEST_STARTED,
+          "lang=${snap.speechLanguageMode.name} text=$text",
+        )
         val decision =
           aiBrain.processInput(
             userText = text,
@@ -1706,6 +1744,10 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
             },
           )
 
+        VoicePipelineDiagnostics.record(
+          VoicePipelineState.GEMINI_RESPONSE_RECEIVED,
+          "actions=${decision.actions.size} replyLen=${decision.spokenReply.length}",
+        )
         // Update follow-up context based on online Gemini plan
         val firstAppAct = decision.actions.firstOrNull { it.type == PlannedActionType.NATIVE_OPEN_APP }
         val firstYtAct = decision.actions.firstOrNull { it.type == PlannedActionType.NATIVE_YOUTUBE_SEARCH }
@@ -1990,6 +2032,10 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         followUpSpeechParts.add(outcome.spokenFeedback)
       }
       if (outcome.succeeded) {
+        VoicePipelineDiagnostics.record(
+          VoicePipelineState.APP_COMMAND_EXECUTED,
+          "OK ${action.type.name}: ${outcome.summary}",
+        )
         updateExecutionStep(stepId, ExecutionStepStatus.DONE, outcome.summary)
         _uiState.update { s ->
           syncDerivedTabMirrors(
@@ -2002,6 +2048,10 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
           )
         }
       } else {
+        VoicePipelineDiagnostics.record(
+          VoicePipelineState.VOICE_PIPELINE_ERROR,
+          "Action FAILED ${action.type.name}: ${outcome.summary}",
+        )
         updateExecutionStep(stepId, ExecutionStepStatus.FAILED, outcome.summary)
         _uiState.update { s ->
           syncDerivedTabMirrors(
@@ -2052,6 +2102,10 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
   private fun handleAiError(command: String, message: String) {
     JarvisForegroundService.setProcessingState(false)
+    VoicePipelineDiagnostics.record(
+      VoicePipelineState.VOICE_PIPELINE_ERROR,
+      "AI error for '$command': $message",
+    )
     val preferBn = _uiState.value.speechLanguageMode != SpeechLanguageMode.ENGLISH
     val friendlyText =
       if (preferBn) "স্যার, অনুরোধটি প্রক্রিয়া করতে সমস্যা হয়েছে: $message"

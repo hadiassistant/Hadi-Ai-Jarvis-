@@ -782,4 +782,294 @@ class ExampleRobolectricTest {
     assertFalse(vs.allowSilentFallback)
     assertTrue(speakingEvents.isEmpty())
   }
+
+  @Test
+  fun `speech intent uses online asr when connected and sets silence endpointing extras`() {
+    val onlineBnIntent =
+      com.example.audio.JarvisSpeechEngine.buildSpeechIntent(
+        languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+        preferOffline = false,
+      )
+    assertEquals("bn-BD", onlineBnIntent.getStringExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE))
+    assertFalse(onlineBnIntent.getBooleanExtra(android.speech.RecognizerIntent.EXTRA_PREFER_OFFLINE, true))
+    assertEquals(
+      2200L,
+      onlineBnIntent.getLongExtra(android.speech.RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 0L),
+    )
+    assertEquals(
+      1500L,
+      onlineBnIntent.getLongExtra(
+        android.speech.RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+        0L,
+      ),
+    )
+    assertEquals(
+      2200L,
+      onlineBnIntent.getLongExtra(
+        android.speech.RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+        0L,
+      ),
+    )
+
+    val offlineEnIntent =
+      com.example.audio.JarvisSpeechEngine.buildSpeechIntent(
+        languageMode = com.example.model.SpeechLanguageMode.ENGLISH,
+        preferOffline = true,
+      )
+    assertEquals("en-US", offlineEnIntent.getStringExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE))
+    assertTrue(offlineEnIntent.getBooleanExtra(android.speech.RecognizerIntent.EXTRA_PREFER_OFFLINE, false))
+  }
+
+  @Test
+  fun `gemini tts pipeline records exact diagnostic stages on success and failure and echo guard resumes once`() {
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val engine = com.example.audio.JarvisSpeechEngine(context)
+    var vs = com.example.model.VoiceSystemState()
+    val speakingEvents = mutableListOf<Boolean>()
+    var failPlayback = false
+    var failSynthesis = false
+
+    val provider =
+      com.example.voice.GeminiAiVoiceProvider(
+        context = context,
+        femaleVoiceNameProvider = { "Aoede" },
+        maleVoiceNameProvider = { "Puck" },
+        onSpeakingChanged = { speakingEvents.add(it) },
+        synthesizerOverride = { _, _, _ ->
+          if (failSynthesis) throw java.io.IOException("Simulated TTS network error")
+          com.example.voice.SynthesizedAudioClip(
+            audioBytes = ByteArray(128) { 5 },
+            mimeType = "audio/L16;rate=24000",
+          )
+        },
+        chunkPlayerOverride = { _, _, _ -> !failPlayback },
+      )
+    val coordinator =
+      com.example.voice.VoiceSystemCoordinator(
+        context = context,
+        speechEngine = engine,
+        initialStateProvider = { vs },
+        onVoiceStateChanged = { vs = it },
+        onStatusNote = {},
+        onSpeakingChanged = { speakingEvents.add(it) },
+        geminiProviderOverride = provider,
+        hasInternetOverride = { true },
+      )
+
+    // 1. Multi-chunk success -> TTS_SYNTHESIS_STARTED -> AUDIO_PLAYBACK_STARTED -> AUDIO_PLAYBACK_COMPLETED
+    val text = List(6) { "বাক্য নম্বর ${it + 1} এখানে যুক্ত করা হলো বাংলা ভাষায়।" }.joinToString(" ")
+    val (_, okOutcome) =
+      kotlinx.coroutines.runBlocking {
+        coordinator.speakWithLockedIdentity(
+          rawReply = text,
+          userText = "গল্প বলো",
+          gender = VoiceGender.FEMALE,
+          speedMultiplier = 1.0f,
+          volume = 1.0f,
+        )
+      }
+    assertTrue(okOutcome is com.example.voice.SynthesisOutcome.Started)
+    val okStages = com.example.service.VoicePipelineDiagnostics.snapshot.value.recentEvents.map { it.stage }
+    assertTrue(com.example.service.VoicePipelineState.TTS_SYNTHESIS_STARTED in okStages)
+    assertTrue(com.example.service.VoicePipelineState.AUDIO_PLAYBACK_STARTED in okStages)
+    assertTrue(com.example.service.VoicePipelineState.AUDIO_PLAYBACK_COMPLETED in okStages)
+    assertFalse(com.example.service.VoicePipelineState.VOICE_PIPELINE_ERROR in okStages)
+    assertEquals(listOf(true, false), speakingEvents)
+
+    // Echo Guard resumes listening exactly once when speaking changes true -> false while ON
+    val onState =
+      com.example.service.MicrophoneStateController.MicSnapshot(
+        userPreferenceOn = true,
+        serviceRunning = true,
+        hardwareCapturing = false,
+        hasInternet = true,
+        hasPermission = true,
+        lowBatteryPaused = false,
+        isSpeaking = false,
+      )
+    val (speakingState, speakEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        onState,
+        com.example.service.MicrophoneStateController.MicControlEvent.AssistantSpeakingChanged(true),
+      )
+    assertEquals(com.example.service.MicrophoneStateController.MicSideEffect.PAUSE_FOR_ECHO_GUARD, speakEffect)
+    val (afterSpeakState, resumeEffect) =
+      com.example.service.MicrophoneStateController.reduce(
+        speakingState,
+        com.example.service.MicrophoneStateController.MicControlEvent.AssistantSpeakingChanged(false),
+      )
+    assertEquals(
+      com.example.service.MicrophoneStateController.MicSideEffect.SCHEDULE_VAD_RESUME_AFTER_SPEECH,
+      resumeEffect,
+    )
+    assertTrue(afterSpeakState.userVisibleMicOn)
+
+    // 2. Playback failure -> VOICE_PIPELINE_ERROR, NO AUDIO_PLAYBACK_COMPLETED
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+    failPlayback = true
+    val (_, playFailOutcome) =
+      kotlinx.coroutines.runBlocking {
+        coordinator.speakWithLockedIdentity(
+          rawReply = "হ্যালো",
+          userText = "হ্যালো",
+          gender = VoiceGender.FEMALE,
+          speedMultiplier = 1.0f,
+          volume = 1.0f,
+        )
+      }
+    assertTrue(playFailOutcome is com.example.voice.SynthesisOutcome.Failed)
+    val playFailStages = com.example.service.VoicePipelineDiagnostics.snapshot.value.recentEvents.map { it.stage }
+    assertTrue(com.example.service.VoicePipelineState.TTS_SYNTHESIS_STARTED in playFailStages)
+    assertTrue(com.example.service.VoicePipelineState.AUDIO_PLAYBACK_STARTED in playFailStages)
+    assertFalse(com.example.service.VoicePipelineState.AUDIO_PLAYBACK_COMPLETED in playFailStages)
+    assertTrue(com.example.service.VoicePipelineState.VOICE_PIPELINE_ERROR in playFailStages)
+
+    // 3. Synthesis failure -> VOICE_PIPELINE_ERROR, NO AUDIO_PLAYBACK_STARTED or COMPLETED
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+    failPlayback = false
+    failSynthesis = true
+    val (_, synthFailOutcome) =
+      kotlinx.coroutines.runBlocking {
+        coordinator.speakWithLockedIdentity(
+          rawReply = "হ্যালো",
+          userText = "হ্যালো",
+          gender = VoiceGender.FEMALE,
+          speedMultiplier = 1.0f,
+          volume = 1.0f,
+        )
+      }
+    assertTrue(synthFailOutcome is com.example.voice.SynthesisOutcome.Failed)
+    val synthFailStages = com.example.service.VoicePipelineDiagnostics.snapshot.value.recentEvents.map { it.stage }
+    assertTrue(com.example.service.VoicePipelineState.TTS_SYNTHESIS_STARTED in synthFailStages)
+    assertFalse(com.example.service.VoicePipelineState.AUDIO_PLAYBACK_STARTED in synthFailStages)
+    assertFalse(com.example.service.VoicePipelineState.AUDIO_PLAYBACK_COMPLETED in synthFailStages)
+    assertTrue(com.example.service.VoicePipelineState.VOICE_PIPELINE_ERROR in synthFailStages)
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+  }
+
+  @Test
+  fun `zero loss pre roll wav flows through gemini transcriber to app launcher and gemini brain`() {
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val frameSize = 1024
+    val assembler =
+      com.example.audio.PcmPreRollUtteranceAssembler(
+        sampleRateHz = 16_000,
+        preRollMs = 256L,
+        triggerHoldMs = 128L,
+        endSilenceMs = 128L,
+        maxUtteranceMs = 2000L,
+        minVoicedMs = 128L,
+      )
+
+    // Assemble a REAL utterance WAV whose opening pre-roll frame holds marker 777
+    assembler.processFrame(ShortArray(frameSize) { 777 }, frameSize, isSpeechLike = false)
+    assembler.processFrame(ShortArray(frameSize) { 1500 }, frameSize, isSpeechLike = true)
+    assembler.processFrame(ShortArray(frameSize) { 1600 }, frameSize, isSpeechLike = true)
+    assembler.processFrame(ShortArray(frameSize) { 5 }, frameSize, isSpeechLike = false)
+    val captured = assembler.processFrame(ShortArray(frameSize) { 5 }, frameSize, isSpeechLike = false)
+    org.junit.Assert.assertNotNull(captured)
+    captured!!
+
+    val receivedWavs = mutableListOf<ByteArray>()
+    var nextScriptedResponse: com.example.audio.AudioTranscriptionResult =
+      com.example.audio.AudioTranscriptionResult.Success("YouTube খোলো", "test-model", 120L)
+    val transcriber =
+      com.example.audio.GeminiAudioTranscriber(
+        transcriberOverride = { wav, _ ->
+          receivedWavs.add(wav)
+          nextScriptedResponse
+        },
+      )
+
+    val telemetry = com.example.telemetry.LiveDeviceTelemetry()
+    val commandCases =
+      listOf(
+        "YouTube খোলো" to "youtube",
+        "Open YouTube" to "youtube",
+        "Telegram খোলো" to "telegram",
+      )
+    commandCases.forEach { (spoken, expectedTarget) ->
+      nextScriptedResponse = com.example.audio.AudioTranscriptionResult.Success(spoken, "test-model", 90L)
+      val tr =
+        kotlinx.coroutines.runBlocking {
+          transcriber.transcribe(captured.wavBytes, com.example.model.SpeechLanguageMode.BENGALI)
+        }
+      assertTrue(tr is com.example.audio.AudioTranscriptionResult.Success)
+      val emitDecision =
+        com.example.service.JarvisForegroundService.evaluateTranscriptForEmit(
+          transcript = (tr as com.example.audio.AudioTranscriptionResult.Success).transcript,
+          verifyWakeWord = false,
+          aliases = emptyList(),
+          minConfidence = 0.65f,
+        )
+      assertTrue(emitDecision is com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.EmitCommand)
+      val route =
+        com.example.ai.OfflineCommandProcessor.tryHandle(
+          text = (emitDecision as com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.EmitCommand).commandText,
+          telemetry = telemetry,
+          languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+        )
+      assertTrue("Expected local app launch for '$spoken'", route.handledLocally)
+      assertTrue(
+        route.actions.any {
+          it.type == com.example.ai.PlannedActionType.NATIVE_OPEN_APP &&
+            it.target.equals(expectedTarget, ignoreCase = true)
+        },
+      )
+    }
+
+    // Confirm the exact pre-roll marker survived all the way into GeminiAudioTranscriber!
+    assertEquals(3, receivedWavs.size)
+    receivedWavs.forEach { wav ->
+      assertTrue(com.example.voice.GeminiAiVoiceProvider.isRiffWave(wav))
+      val decoded = com.example.audio.PcmPreRollUtteranceAssembler.littleEndianWavToSamples(wav)
+      assertEquals(777.toShort(), decoded[0])
+      assertEquals(1500.toShort(), decoded[frameSize])
+    }
+
+    // General Bengali & English questions must pass through to JarvisAiBrain (handledLocally == false)
+    listOf("বাংলাদেশের রাজধানী কী?", "Explain gravity in Bengali").forEach { q ->
+      nextScriptedResponse = com.example.audio.AudioTranscriptionResult.Success(q, "test-model", 100L)
+      val tr =
+        kotlinx.coroutines.runBlocking {
+          transcriber.transcribe(captured.wavBytes, com.example.model.SpeechLanguageMode.BENGALI)
+        }
+      assertTrue(tr is com.example.audio.AudioTranscriptionResult.Success)
+      val route =
+        com.example.ai.OfflineCommandProcessor.tryHandle(
+          text = (tr as com.example.audio.AudioTranscriptionResult.Success).transcript,
+          telemetry = telemetry,
+          languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+        )
+      assertFalse("Expected Gemini AI routing for '$q'", route.handledLocally)
+    }
+
+    // Empty/noise normalization & truthful error classification (no silent faking!)
+    assertEquals("", com.example.audio.GeminiAudioTranscriber.normalizeTranscript("[silence]"))
+    assertEquals("", com.example.audio.GeminiAudioTranscriber.normalizeTranscript("No speech"))
+    val authErr = com.example.audio.GeminiAudioTranscriber.classifyError(IllegalStateException("HTTP 403 App Check failed"))
+    assertEquals("APP_CHECK_OR_AUTH", authErr.reasonCode)
+    assertFalse(authErr.isTransient)
+    val offlineErr = com.example.audio.GeminiAudioTranscriber.classifyError(java.net.UnknownHostException("offline"))
+    assertEquals("OFFLINE", offlineErr.reasonCode)
+    assertTrue(offlineErr.isNetworkError)
+
+    // InstalledAppRegistry resolves dynamic Bengali & English entries; missing app returns honest failure
+    val installed =
+      listOf(
+        com.example.nativecontrol.InstalledAppEntry("YouTube", "com.google.android.youtube", "HomeActivity"),
+        com.example.nativecontrol.InstalledAppEntry("Telegram", "org.telegram.messenger", "LaunchActivity"),
+      )
+    assertTrue(com.example.nativecontrol.InstalledAppRegistry.matchApp("ইউটিউব", installed) is com.example.nativecontrol.AppMatchResult.ExactMatch)
+    assertTrue(com.example.nativecontrol.InstalledAppRegistry.matchApp("Telegram", installed) is com.example.nativecontrol.AppMatchResult.ExactMatch)
+    val missingLaunch = com.example.nativecontrol.NativeAndroidController(context).launchApp("NonExistentAppXYZ")
+    assertFalse(missingLaunch.succeeded)
+
+    // Diagnostics recorded SPEECH_RECOGNITION_ACTIVE from the real transcriber path
+    val stages = com.example.service.VoicePipelineDiagnostics.snapshot.value.recentEvents.map { it.stage }
+    assertTrue(com.example.service.VoicePipelineState.SPEECH_RECOGNITION_ACTIVE in stages)
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+  }
 }

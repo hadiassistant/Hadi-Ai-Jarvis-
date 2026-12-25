@@ -10,6 +10,8 @@ import com.example.model.DEFAULT_GEMINI_MALE_VOICE_NAME
 import com.example.model.EmotionalSpeechStyle
 import com.example.model.VoiceGender
 import com.example.model.VoiceProviderKind
+import com.example.service.VoicePipelineDiagnostics
+import com.example.service.VoicePipelineState
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -167,6 +169,10 @@ class GeminiAiVoiceProvider(
             )
           val chunks = JarvisSpeechEngine.splitIntoSpeechChunks(request.text, maxLen = TTS_CHUNK_MAX_CHARS)
           if (chunks.isEmpty()) {
+            VoicePipelineDiagnostics.record(
+              VoicePipelineState.VOICE_PIPELINE_ERROR,
+              "TTS skipped: empty text for voice $lockedVoiceName.",
+            )
             return@withContext SynthesisOutcome.Failed(
               providerId = kind.providerId,
               reasonCode = "EMPTY_TEXT",
@@ -176,6 +182,10 @@ class GeminiAiVoiceProvider(
             )
           }
 
+          VoicePipelineDiagnostics.record(
+            VoicePipelineState.TTS_SYNTHESIS_STARTED,
+            "voice=$lockedVoiceName lang=$effectiveLangTag chunks=${chunks.size}",
+          )
           var startedSpeaking = false
           var lastChunkPlayed = 0
           var playbackFailed = false
@@ -264,6 +274,10 @@ class GeminiAiVoiceProvider(
             }
 
             if (interrupted || activeGenerationToken.get() != myToken) {
+              VoicePipelineDiagnostics.record(
+                VoicePipelineState.VOICE_PIPELINE_ERROR,
+                "TTS interrupted ($lastChunkPlayed/${chunks.size} chunks played).",
+              )
               return@withContext SynthesisOutcome.Failed(
                 providerId = kind.providerId,
                 reasonCode = "INTERRUPTED",
@@ -275,20 +289,29 @@ class GeminiAiVoiceProvider(
 
             if (playbackFailed || lastChunkPlayed < chunks.size) {
               val preferBn = !effectiveLangTag.startsWith("en", ignoreCase = true)
+              val msg =
+                if (preferBn) {
+                  "তৈরিকৃত AI অডিও প্লেব্যাক ব্যর্থ হয়েছে (${lastChunkPlayed}/${chunks.size} অংশ সম্পন্ন)। কোনো Android Default ভয়েস ব্যবহার করা হয়নি।"
+                } else {
+                  "Synthesized AI audio playback failed (${lastChunkPlayed}/${chunks.size} parts completed). No Android Default TTS fallback was used."
+                }
+              VoicePipelineDiagnostics.record(
+                VoicePipelineState.VOICE_PIPELINE_ERROR,
+                "PLAYBACK_ERROR ($lastChunkPlayed/${chunks.size} chunks, voice=$lockedVoiceName)",
+              )
               return@withContext SynthesisOutcome.Failed(
                 providerId = kind.providerId,
                 reasonCode = "PLAYBACK_ERROR",
                 preservedVoiceId = lockedVoiceName,
-                errorMessage =
-                  if (preferBn) {
-                    "তৈরিকৃত AI অডিও প্লেব্যাক ব্যর্থ হয়েছে (${lastChunkPlayed}/${chunks.size} অংশ সম্পন্ন)। কোনো Android Default ভয়েস ব্যবহার করা হয়নি।"
-                  } else {
-                    "Synthesized AI audio playback failed (${lastChunkPlayed}/${chunks.size} parts completed). No Android Default TTS fallback was used."
-                  },
+                errorMessage = msg,
                 isTransient = true,
               )
             }
 
+            VoicePipelineDiagnostics.record(
+              VoicePipelineState.AUDIO_PLAYBACK_COMPLETED,
+              "voice=$lockedVoiceName parts=$lastChunkPlayed/${chunks.size}",
+            )
             val genderLabel = if (request.profile.gender == VoiceGender.FEMALE) "Female" else "Male"
             SynthesisOutcome.Started(
               providerId = kind.providerId,
@@ -298,6 +321,10 @@ class GeminiAiVoiceProvider(
             )
           } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
+            VoicePipelineDiagnostics.record(
+              VoicePipelineState.VOICE_PIPELINE_ERROR,
+              "TTS coroutine cancelled ($lastChunkPlayed/${chunks.size}).",
+            )
             SynthesisOutcome.Failed(
               providerId = kind.providerId,
               reasonCode = "INTERRUPTED",
@@ -309,6 +336,10 @@ class GeminiAiVoiceProvider(
             val preferBn = !effectiveLangTag.startsWith("en", ignoreCase = true)
             val (code, message, transient) = classifyTtsError(e, preferBn)
             Log.w(TAG, "Gemini AI TTS failed [$code]: ${e.message}", e)
+            VoicePipelineDiagnostics.record(
+              VoicePipelineState.VOICE_PIPELINE_ERROR,
+              "TTS failure [$code]: ${e.message?.take(120) ?: "unknown"}",
+            )
             SynthesisOutcome.Failed(
               providerId = kind.providerId,
               reasonCode = code,
@@ -347,9 +378,17 @@ class GeminiAiVoiceProvider(
     if (interrupted || activeGenerationToken.get() != generationToken) return false
     chunkPlayerOverride?.let { overridePlayer ->
       return try {
+        VoicePipelineDiagnostics.record(
+          VoicePipelineState.AUDIO_PLAYBACK_STARTED,
+          "override_player ext=$extension bytes=${bytes.size}",
+        )
         overridePlayer(bytes, extension, volume)
       } catch (e: Throwable) {
         Log.w(TAG, "Injected chunk player failed: ${e.message}", e)
+        VoicePipelineDiagnostics.record(
+          VoicePipelineState.VOICE_PIPELINE_ERROR,
+          "Injected chunk player threw: ${e.message?.take(120) ?: "unknown"}",
+        )
         false
       }
     }
@@ -405,6 +444,10 @@ class GeminiAiVoiceProvider(
             activePlayer = mp
             activeTempFile = tmp
             mp.start()
+            VoicePipelineDiagnostics.record(
+              VoicePipelineState.AUDIO_PLAYBACK_STARTED,
+              "MediaPlayer started ext=$extension bytes=${bytes.size}",
+            )
           }
 
           pulseJob =

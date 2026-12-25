@@ -7,20 +7,20 @@
 - **Starting State:** Continued directly inside the live workspace source tree across all three implementation stages. All existing assets, Golden/Orange 3D holographic Core, 10 rotating tabs, animations, Voice Manager (`101.mp3`), security rules, and `signingConfigs` were preserved intact.
 
 ## 1. Automated Build, Test & Lint Results
-- **Command:** `./gradlew :app:clean` followed by `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:compileReleaseKotlin --stacktrace --console=plain`
+- **Command:** `JAVA_TOOL_OPTIONS="-Duser.home=/home/appuser" ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:compileReleaseKotlin --console=plain`
 - **Result:** **BUILD SUCCESSFUL**
-- **Pure JVM Unit Tests (`ExampleUnitTest`):** **51 / 51 PASS** (`0` failed, `0` errors, `0` skipped, `0.492s`)
-- **Robolectric Tests (`ExampleRobolectricTest`):** **13 / 13 PASS** (`0` failed, `0` errors, `0` skipped, `17.85s`)
-- **Total Automated Tests:** **64 / 64 PASS**
+- **Pure JVM Unit Tests (`ExampleUnitTest`):** **57 / 57 PASS** (`0` failed, `0` errors, `0` skipped, `0.473s`)
+- **Robolectric Tests (`ExampleRobolectricTest`):** **16 / 16 PASS** (`0` failed, `0` errors, `0` skipped, `15.141s`)
+- **Total Automated Tests:** **73 / 73 PASS**
 - **Android Lint (`:app:lintDebug`):** **PASS — 0 errors, 79 warnings, 4 hints**
 - **Release Kotlin Compilation (`:app:compileReleaseKotlin`):** **PASS**
 
-## 2. Clean Debug APK & Source ZIP Artifacts
+## 2. Debug APK, Architecture & Source ZIP Artifacts
+- **Active Continuous STT Architecture:** Single continuous `AudioRecord` (`16kHz` mono PCM-16) + local `1000ms` RAM pre-roll ring buffer (`PcmPreRollUtteranceAssembler`) → complete `audio/wav` utterance → `GeminiAudioTranscriber` (`Firebase.ai`, `gemini-4-hydrogen` primary / `gemini-3.5-flash-lite` failover; Bengali `bn-BD`, English `en-US`, mixed). Android `SpeechRecognizer` is bypassed during continuous background listening, eliminating both lost opening words and start/error beep loops.
 - **Debug APK:** `app/build/outputs/apk/debug/app-debug.apk`
-- **Size:** `24,867,420` bytes (~23.7 MB)
-- **SHA-256:** `fd4c5fe093c908f82a44f61651babe39810f0ea57933f28f30e85680ac5040f2` (also saved in `app/build/outputs/apk/debug/app-debug.apk.sha256`)
-- **Source ZIP:** `JARVIS_PRIVATE_PERSONAL_EDITION_FINAL_SOURCE.zip` (`133` entries, `12,201,191` bytes, `testzip() = None`, zero leaked secrets/keystores)
-- **Source ZIP SHA-256:** `162f193409d7ffdf6cd41cca8111f18a8027d0258322d6fc04d1b3d4bb3d8279`
+- **Size:** `25,038,620` bytes (~23.9 MB)
+- **SHA-256:** `1b74291fc8d805b46db55dcac7e8722d2d5ede3d498ea83534e17c04775aeaf2` (also saved in `app/build/outputs/apk/debug/app-debug.apk.sha256`)
+- **Source ZIP:** `JARVIS_PRIVATE_PERSONAL_EDITION_FINAL_SOURCE.zip` (re-exported from this verified workspace; excludes keystores, `.env`, build outputs, APKs, and secrets)
 - **Package Metadata (`aapt2 dump badging`):** `package: name='com.aistudio.auravoice.mzkqrx' versionCode='2' versionName='1.1' minSdkVersion='24' targetSdkVersion='36' compileSdkVersion='36'`
 - **Signature (`apksigner verify --print-certs`):** V2 Signer `CN=Android Debug, O=Android, C=US`, SHA-1 `4caaa6fb1090a3774aee466cc5b661331059db86` (matches `app/google-services.json`), SHA-256 `bb70e4998b84300ddeb69c734afd5ab97eb2fc166ae71b81b1606e33194e3639`
 - **Embedded Secret & Asset Scan:** `APK_BAD_FILES: []` (zero `.jks`, `.keystore`, `.env`, private keys, or service-account files), `APK_SECRET_PATTERN_HITS: []`, `HAS_101_MP3: True`
