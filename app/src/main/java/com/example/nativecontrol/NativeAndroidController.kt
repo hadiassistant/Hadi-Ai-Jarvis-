@@ -1149,6 +1149,61 @@ class NativeAndroidController(
     startIntentSafe(intent, "App Permissions")
   }
 
+  fun openSettingsSection(section: String): NativeActionResult =
+    when (section.trim().uppercase()) {
+      "WIFI" -> openWifiControls()
+      "DISPLAY" -> startIntentSafe(Intent(Settings.ACTION_DISPLAY_SETTINGS), "Opened Android Display Settings")
+      "SOUND" -> startIntentSafe(Intent(Settings.ACTION_SOUND_SETTINGS), "Opened Android Sound Settings")
+      "BATTERY" -> startIntentSafe(Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS), "Opened Android Battery Settings")
+      "ACCESSIBILITY" ->
+        startIntentSafe(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), "Opened Android Accessibility Settings")
+      "NOTIFICATIONS" ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          val intent =
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+              putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+          startIntentSafe(intent, "Opened Notification Settings")
+        } else {
+          startIntentSafe(Intent(Settings.ACTION_SETTINGS), "Opened Android Settings")
+        }
+      "APPS" ->
+        startIntentSafe(Intent(Settings.ACTION_APPLICATION_SETTINGS), "Opened Android Applications Settings")
+      "LOCATION" ->
+        startIntentSafe(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS), "Opened Android Location Settings")
+      "ALL_FILES" ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          val appIntent =
+            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+              data = Uri.fromParts("package", context.packageName, null)
+            }
+          val res = startIntentSafe(appIntent, "Opened All Files Access Settings")
+          if (res.succeeded) res
+          else startIntentSafe(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), "Opened All Files Access")
+        } else {
+          startIntentSafe(Intent(Settings.ACTION_SETTINGS), "Opened Android Settings")
+        }
+      else -> startIntentSafe(Intent(Settings.ACTION_SETTINGS), "Opened Android Settings")
+    }
+
+  /**
+   * Safe phone dialer launcher using ACTION_DIAL (user explicitly presses Call; never places silent calls).
+   */
+  fun openPhoneDialer(recipientOrNumber: String): NativeActionResult {
+    val raw = recipientOrNumber.trim()
+    val resolvedNumber =
+      if (raw.isBlank()) ""
+      else lookupContactPhone(raw) ?: raw.filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
+    val uri = if (resolvedNumber.isNotBlank()) Uri.parse("tel:${Uri.encode(resolvedNumber)}") else null
+    val intent =
+      if (uri != null) Intent(Intent.ACTION_DIAL, uri)
+      else Intent(Intent.ACTION_DIAL)
+    val label =
+      if (resolvedNumber.isNotBlank()) "Opened Phone Dialer with $resolvedNumber (tap Call to dial)"
+      else "Opened Phone Dialer"
+    return startIntentSafe(intent, label)
+  }
+
   private fun startIntentSafe(intent: Intent, successMessage: String): NativeActionResult {
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     return try {

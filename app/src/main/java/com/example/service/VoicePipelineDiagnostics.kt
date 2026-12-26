@@ -79,6 +79,41 @@ data class CaptureHealthSnapshot(
       (if (!lastError.isNullOrBlank()) " err=$lastError" else "")
 }
 
+data class DiagnosticTraceRecord(
+  val id: String,
+  val timestampMs: Long = System.currentTimeMillis(),
+  val transcript: String = "",
+  val selectedModel: String = "",
+  val apiRequestStatus: String = "PENDING",
+  val responseStatus: String = "PENDING",
+  val commandClassification: String = "",
+  val selectedFunction: String = "",
+  val functionArgs: String = "",
+  val executionResult: String = "",
+  val ttsPlaybackResult: String = "PENDING",
+  val errorDetail: String = "",
+) {
+  fun formattedCompact(): String {
+    val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(timestampMs))
+    val parts =
+      buildList {
+        add("[$time]")
+        if (commandClassification.isNotBlank()) add(commandClassification)
+        if (selectedModel.isNotBlank()) add("model=$selectedModel")
+        if (apiRequestStatus.isNotBlank()) add("req=$apiRequestStatus")
+        if (responseStatus.isNotBlank()) add("resp=$responseStatus")
+        if (selectedFunction.isNotBlank()) {
+          val argsText = if (functionArgs.isNotBlank()) "($functionArgs)" else "()"
+          add("fn=$selectedFunction$argsText")
+        }
+        if (executionResult.isNotBlank()) add("exec=$executionResult")
+        if (ttsPlaybackResult.isNotBlank()) add("tts=$ttsPlaybackResult")
+        if (errorDetail.isNotBlank()) add("err=$errorDetail")
+      }
+    return parts.joinToString(" | ")
+  }
+}
+
 data class VoicePipelineSnapshot(
   val currentStage: VoicePipelineState? = null,
   val lastSuccessfulStage: VoicePipelineState? = null,
@@ -101,6 +136,7 @@ data class VoicePipelineSnapshot(
   val lastError: String? = null,
   val captureHealth: CaptureHealthSnapshot = CaptureHealthSnapshot(),
   val recentEvents: List<VoicePipelineEvent> = emptyList(),
+  val recentTraces: List<DiagnosticTraceRecord> = emptyList(),
 )
 
 /**
@@ -234,11 +270,75 @@ object VoicePipelineDiagnostics {
       val cur = _snapshot.value
       val nextStatuses = cur.stageStatuses.toMutableMap()
       nextStatuses[PipelineDisplayStage.AOEDE_PLAYBACK] = clean.take(96)
+      val nextTraces =
+        if (cur.recentTraces.isNotEmpty()) {
+          cur.recentTraces.dropLast(1) + cur.recentTraces.last().copy(ttsPlaybackResult = clean)
+        } else {
+          cur.recentTraces
+        }
       _snapshot.value =
         cur.copy(
           stageStatuses = nextStatuses,
           aoedePlaybackStatus = clean,
+          recentTraces = nextTraces,
         )
+    }
+  }
+
+  private const val MAX_TRACES = 20
+
+  fun startTrace(
+    traceId: String,
+    transcript: String,
+    classification: String = "",
+    nowMs: Long = System.currentTimeMillis(),
+  ) {
+    val record =
+      DiagnosticTraceRecord(
+        id = traceId,
+        timestampMs = nowMs,
+        transcript = sanitize(transcript),
+        commandClassification = sanitize(classification).take(32),
+      )
+    synchronized(lock) {
+      val cur = _snapshot.value
+      val nextTraces = (cur.recentTraces + record).takeLast(MAX_TRACES)
+      _snapshot.value = cur.copy(recentTraces = nextTraces)
+    }
+  }
+
+  fun updateTrace(
+    traceId: String,
+    selectedModel: String? = null,
+    apiRequestStatus: String? = null,
+    responseStatus: String? = null,
+    commandClassification: String? = null,
+    selectedFunction: String? = null,
+    functionArgs: String? = null,
+    executionResult: String? = null,
+    ttsPlaybackResult: String? = null,
+    errorDetail: String? = null,
+  ) {
+    synchronized(lock) {
+      val cur = _snapshot.value
+      val idx = cur.recentTraces.indexOfLast { it.id == traceId }
+      if (idx < 0) return
+      val existing = cur.recentTraces[idx]
+      val updated =
+        existing.copy(
+          selectedModel = selectedModel?.let { sanitize(it).take(48) } ?: existing.selectedModel,
+          apiRequestStatus = apiRequestStatus?.let { sanitize(it).take(48) } ?: existing.apiRequestStatus,
+          responseStatus = responseStatus?.let { sanitize(it).take(64) } ?: existing.responseStatus,
+          commandClassification = commandClassification?.let { sanitize(it).take(32) } ?: existing.commandClassification,
+          selectedFunction = selectedFunction?.let { sanitize(it).take(48) } ?: existing.selectedFunction,
+          functionArgs = functionArgs?.let { sanitize(it).take(120) } ?: existing.functionArgs,
+          executionResult = executionResult?.let { sanitize(it).take(140) } ?: existing.executionResult,
+          ttsPlaybackResult = ttsPlaybackResult?.let { sanitize(it).take(80) } ?: existing.ttsPlaybackResult,
+          errorDetail = errorDetail?.let { sanitize(it).take(160) } ?: existing.errorDetail,
+        )
+      val mutable = cur.recentTraces.toMutableList()
+      mutable[idx] = updated
+      _snapshot.value = cur.copy(recentTraces = mutable)
     }
   }
 

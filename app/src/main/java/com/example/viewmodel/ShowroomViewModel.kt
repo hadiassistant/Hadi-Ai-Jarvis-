@@ -12,6 +12,8 @@ import com.example.ai.AliasMatchResult
 import com.example.ai.ConversationContext
 import com.example.ai.DynamicAliasEngine
 import com.example.ai.JarvisAiBrain
+import com.example.ai.JarvisAndroidFunctionExecutor
+import com.example.ai.JarvisFunctionCallingRegistry
 import com.example.ai.JarvisPlannedAction
 import com.example.ai.OfflineCommandProcessor
 import com.example.ai.PlannedActionType
@@ -1520,6 +1522,8 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         "${if (fromVoice) "voice" else "text"}: $text",
       )
     }
+    val traceId = UUID.randomUUID().toString()
+    VoicePipelineDiagnostics.startTrace(traceId = traceId, transcript = text)
 
     // Refresh genuine Android hardware/permission snapshot synchronously before routing
     val freshTelemetry = AndroidDeviceTelemetryReader.readSnapshot(getApplication())
@@ -1594,7 +1598,14 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         foregroundPackage = fgPkg,
         ownPackageName = ownPkg,
       )
-    if (!isOnline || !cloudAiAllowed || localDecision.handledLocally) {
+    val isOnlineConversationGreeting =
+      isOnline &&
+        cloudAiAllowed &&
+        localDecision.handledLocally &&
+        localDecision.actions.isEmpty() &&
+        !localDecision.awaitVoiceFollowUp &&
+        !localDecision.needsClarification
+    if (!isOnline || !cloudAiAllowed || (localDecision.handledLocally && !isOnlineConversationGreeting)) {
       val localRoute =
         when {
           localDecision.handledLocally ->
@@ -1603,6 +1614,15 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
           else -> "OFFLINE_LOCAL"
         }
       VoicePipelineDiagnostics.record(VoicePipelineState.INTENT_ROUTED, localRoute)
+      VoicePipelineDiagnostics.updateTrace(
+        traceId = traceId,
+        selectedModel = "LOCAL_ROUTER",
+        apiRequestStatus = if (localDecision.handledLocally) "LOCAL" else "OFFLINE",
+        responseStatus = "OK",
+        commandClassification = if (localDecision.actions.isNotEmpty()) "COMMAND" else "LOCAL_REPLY",
+        selectedFunction = localDecision.actions.firstOrNull()?.type?.name ?: "",
+        functionArgs = localDecision.actions.firstOrNull()?.target.orEmpty(),
+      )
       conversationContext = localDecision.updatedContext
       val effectiveReply =
         if (!localDecision.handledLocally && !cloudAiAllowed) {
@@ -1659,6 +1679,79 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         )
       }
       focusTabToFront(targetTab)
+      // For direct app launches, execute FIRST and report the truthful real Android outcome
+      // so JARVIS never falsely claims "Launching X" when X is not installed.
+      val isSingleDirectAppLaunch =
+        localDecision.actions.size == 1 &&
+          localDecision.actions.first().type == PlannedActionType.NATIVE_OPEN_APP
+      if (isSingleDirectAppLaunch) {
+        viewModelScope.launch {
+          val launchAct = localDecision.actions.first()
+          JarvisForegroundService.setProcessingState(true)
+          updateExecutionStep("local_0", ExecutionStepStatus.RUNNING, describeActionStep(launchAct))
+          val outcome = executePlannedAction(launchAct)
+          VoicePipelineDiagnostics.updateCommandResult(
+            "${launchAct.type.name}(${launchAct.target}) -> ${outcome.summary}",
+            succeeded = outcome.succeeded,
+          )
+          VoicePipelineDiagnostics.updateTrace(
+            traceId = traceId,
+            executionResult = "${if (outcome.succeeded) "OK" else "FAILED"}: ${outcome.summary}",
+          )
+          VoicePipelineDiagnostics.record(
+            if (outcome.succeeded) VoicePipelineState.APP_COMMAND_EXECUTED else VoicePipelineState.VOICE_PIPELINE_ERROR,
+            "${if (outcome.succeeded) "OK" else "Action FAILED"} ${launchAct.type.name}: ${outcome.summary}",
+          )
+          updateExecutionStep(
+            "local_0",
+            if (outcome.succeeded) ExecutionStepStatus.DONE else ExecutionStepStatus.FAILED,
+            outcome.summary,
+          )
+          val truthfulReply =
+            if (outcome.succeeded) {
+              effectiveReply
+            } else {
+              outcome.spokenFeedback ?: outcome.summary
+            }
+          val truthfulMsg =
+            ChatMessageUi(
+              id = UUID.randomUUID().toString(),
+              role = ChatMessageRole.JARVIS,
+              text = truthfulReply,
+              timestampLabel = timeStr,
+              planSteps = localSteps.map { it.label },
+            )
+          _uiState.update { state ->
+            syncDerivedTabMirrors(
+              state.copy(
+                chatMessages = state.chatMessages.dropLast(1) + truthfulMsg,
+                aiStage = AiProcessingStage.RESPONDING,
+                taskExecution =
+                  state.taskExecution.copy(
+                    isRunning = false,
+                    currentPhaseLabel = if (outcome.succeeded) "সম্পন্ন হয়েছে" else "অ্যাপ খোলা যায়নি",
+                    completedActions =
+                      if (outcome.succeeded) (state.taskExecution.completedActions + outcome.summary).takeLast(12)
+                      else state.taskExecution.completedActions,
+                    failedActions =
+                      if (!outcome.succeeded) (state.taskExecution.failedActions + outcome.summary).takeLast(12)
+                      else state.taskExecution.failedActions,
+                  ),
+              )
+            )
+          }
+          JarvisForegroundService.setProcessingState(false)
+          speakJarvisReply(
+            replyText = truthfulReply,
+            userText = text,
+            isCommandExecution = true,
+            overrideGender = boundAliasGender,
+          )
+          persistAsync()
+        }
+        return
+      }
+
       val wantsFollowUp =
         fromVoice && (localDecision.awaitVoiceFollowUp || localDecision.needsClarification) && current.micPermissionGranted
       pendingFollowUpListenAfterSpeech = wantsFollowUp
@@ -1688,7 +1781,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
       if (localDecision.actions.isNotEmpty()) {
         viewModelScope.launch {
-          runActionSequence(localDecision.actions, prefix = "local")
+          runActionSequence(localDecision.actions, prefix = "local", traceId = traceId)
           persistAsync()
         }
       } else {
@@ -1729,13 +1822,24 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       try {
         val snap = _uiState.value
-        VoicePipelineDiagnostics.updateModelStatus("gemini-brain", "REQUESTING (${snap.speechLanguageMode.name})", isRequestStage = true)
+        VoicePipelineDiagnostics.updateModelStatus(
+          JarvisAiBrain.PRIMARY_MODEL_NAME,
+          "REQUESTING (${snap.speechLanguageMode.name}, fn-tools)",
+          isRequestStage = true,
+        )
+        VoicePipelineDiagnostics.updateTrace(
+          traceId = traceId,
+          selectedModel = JarvisAiBrain.PRIMARY_MODEL_NAME,
+          apiRequestStatus = "SENT",
+          commandClassification = "AI_ROUTING",
+        )
         VoicePipelineDiagnostics.record(
           VoicePipelineState.GEMINI_REQUEST_STARTED,
-          "lang=${snap.speechLanguageMode.name} text=$text",
+          "model=${JarvisAiBrain.PRIMARY_MODEL_NAME} lang=${snap.speechLanguageMode.name} text=$text",
         )
-        val decision =
-          aiBrain.processInput(
+        val fnExecutor = createAndroidFunctionExecutor()
+        val fcResult =
+          aiBrain.processInputWithFunctionCalling(
             userText = text,
             history = snap.chatMessages.dropLast(1),
             telemetry = snap.deviceTelemetry,
@@ -1748,124 +1852,100 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
             activeAliases = snap.aliases,
             responseMode = snap.responseMode,
             romanticModeActive = snap.voiceSystem.romanticModeActive,
+            functionExecutor = fnExecutor,
             onStreamingHint = { hint ->
               _uiState.update { s ->
                 s.copy(taskExecution = s.taskExecution.copy(currentPhaseLabel = hint))
               }
             },
+            onFunctionExecuted = { exec ->
+              val callSummary = JarvisFunctionCallingRegistry.formatCallSummary(exec.functionName, exec.args)
+              VoicePipelineDiagnostics.updateCommandResult(
+                "$callSummary -> ${exec.summary}",
+                succeeded = exec.succeeded,
+              )
+              VoicePipelineDiagnostics.updateTrace(
+                traceId = traceId,
+                selectedFunction = exec.functionName,
+                functionArgs = exec.args.entries.joinToString(",") { "${it.key}=${it.value.take(28)}" },
+                executionResult = "${if (exec.succeeded) "OK" else "FAILED"}: ${exec.summary}",
+              )
+              VoicePipelineDiagnostics.record(
+                if (exec.succeeded) VoicePipelineState.APP_COMMAND_EXECUTED else VoicePipelineState.VOICE_PIPELINE_ERROR,
+                "${if (exec.succeeded) "OK" else "FAILED"} $callSummary: ${exec.summary}",
+              )
+            },
           )
 
         VoicePipelineDiagnostics.updateModelStatus(
-          "gemini-brain",
-          "OK (actions=${decision.actions.size}, reply=${decision.spokenReply.length}ch)",
+          fcResult.modelName,
+          "OK (calls=${fcResult.executedCalls.size}, reply=${fcResult.spokenReply.length}ch)",
           isRequestStage = false,
+        )
+        VoicePipelineDiagnostics.updateTrace(
+          traceId = traceId,
+          selectedModel = fcResult.modelName,
+          apiRequestStatus = "OK",
+          responseStatus = "OK (${fcResult.spokenReply.length}ch)",
+          commandClassification = fcResult.classification,
         )
         VoicePipelineDiagnostics.record(
           VoicePipelineState.GEMINI_RESPONSE_RECEIVED,
-          "actions=${decision.actions.size} replyLen=${decision.spokenReply.length}",
+          "model=${fcResult.modelName} calls=${fcResult.executedCalls.size} replyLen=${fcResult.spokenReply.length}",
         )
-        // Update follow-up context based on online Gemini plan
-        val firstAppAct = decision.actions.firstOrNull { it.type == PlannedActionType.NATIVE_OPEN_APP }
-        val firstYtAct = decision.actions.firstOrNull { it.type == PlannedActionType.NATIVE_YOUTUBE_SEARCH }
-        if (firstAppAct != null && firstAppAct.target.isNotBlank()) {
-          conversationContext =
-            conversationContext.copy(
-              lastApp = firstAppAct.target,
-              lastTopic = firstAppAct.target,
-              pendingClarification = null,
-            )
-        } else if (firstYtAct != null) {
-          conversationContext =
-            conversationContext.copy(
-              lastApp = "youtube",
-              lastLaunchedPackage = com.example.nativecontrol.NativeAndroidController.YOUTUBE_PACKAGE,
-              lastTopic = "youtube",
-              lastYouTubeQuery = firstYtAct.queryOrCode,
-              pendingClarification = null,
-            )
-        } else {
-          conversationContext = conversationContext.copy(pendingClarification = null)
-        }
 
+        conversationContext = conversationContext.copy(pendingClarification = null)
         val targetTab =
-          ShowroomScreenId.entries.firstOrNull { it.number == decision.relevantTabNumber }
+          ShowroomScreenId.entries.firstOrNull { it.number == fcResult.relevantTabNumber }
             ?: ShowroomScreenId.AI_PROCESSING
         focusTabToFront(targetTab)
 
-        // Check if internet search is requested & enabled
-        val explicitSearchAction = decision.actions.firstOrNull { it.type == PlannedActionType.ONLINE_SEARCH }
-        val resolvedSearchQuery =
-          explicitSearchAction?.queryOrCode?.ifBlank { text } ?: decision.searchQuery
-        var searchSources: List<SearchSourceResult> = emptyList()
-        var finalSpokenReply = decision.spokenReply
-
-        if (resolvedSearchQuery.isNotBlank() && snap.profileSettings.onlineSearchEnabled) {
-          _uiState.update { s ->
-            s.copy(
-              taskExecution = s.taskExecution.copy(currentPhaseLabel = "ওয়েব অনুসন্ধান: \"$resolvedSearchQuery\"")
-            )
-          }
-          searchSources = searchEngine.search(resolvedSearchQuery)
-          if (searchSources.isNotEmpty()) {
-            val synthesized =
-              aiBrain.summarizeSearchResults(
-                userQuery = text,
-                sources = searchSources,
-                personality = snap.profileSettings.personalityMode,
-                preferBengali = preferBengali,
-              )
-            if (synthesized.isNotBlank()) {
-              finalSpokenReply = synthesized
-            }
-          }
-        }
-
-        val executableActions = decision.actions.filter { it.type != PlannedActionType.ONLINE_SEARCH }
-        val actionSteps =
-          executableActions.mapIndexed { idx, act ->
+        val executedSteps =
+          fcResult.executedCalls.mapIndexed { idx, exec ->
             ExecutionStepUi(
-              id = "act_$idx",
-              label = describeActionStep(act),
-              detail = act.target.ifBlank { act.queryOrCode }.ifBlank { "Executing" },
-              status = ExecutionStepStatus.PENDING,
+              id = "fn_$idx",
+              label = "Function: ${exec.functionName}",
+              detail = exec.summary,
+              status =
+                when {
+                  exec.requiresConfirmation -> ExecutionStepStatus.PENDING
+                  exec.succeeded -> ExecutionStepStatus.DONE
+                  else -> ExecutionStepStatus.FAILED
+                },
             )
           }
-
         val allSteps =
           listOf(
-            ExecutionStepUi("understand", "Understanding Command", "Intent parsed", ExecutionStepStatus.DONE),
-            ExecutionStepUi(
-              "plan",
-              if (searchSources.isNotEmpty()) "Searched Web (${searchSources.size} sources)" else "Preparing Action Plan",
-              "${executableActions.size} action(s)",
-              ExecutionStepStatus.DONE,
-            ),
-          ) + actionSteps
+            ExecutionStepUi("understand", "Understanding Request", "Model: ${fcResult.modelName}", ExecutionStepStatus.DONE),
+            ExecutionStepUi("plan", "Function Calling", "${fcResult.executedCalls.size} function(s) executed", ExecutionStepStatus.DONE),
+          ) + executedSteps
 
         val jarvisReplyMsg =
           ChatMessageUi(
             id = UUID.randomUUID().toString(),
             role = ChatMessageRole.JARVIS,
-            text = finalSpokenReply,
+            text = fcResult.spokenReply,
             timestampLabel = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date()),
-            planSteps = actionSteps.map { it.label },
-            sources = searchSources,
+            planSteps = executedSteps.map { "${it.label}: ${it.detail}" },
           )
 
         _uiState.update { s ->
           syncDerivedTabMirrors(
             s.copy(
               aiLoading = false,
-              aiStage =
-                if (executableActions.isNotEmpty()) AiProcessingStage.PROCESSING
-                else AiProcessingStage.RESPONDING,
+              aiStage = AiProcessingStage.RESPONDING,
               chatMessages = s.chatMessages + jarvisReplyMsg,
               taskExecution =
                 s.taskExecution.copy(
-                  isRunning = executableActions.isNotEmpty(),
-                  currentPhaseLabel =
-                    if (executableActions.isNotEmpty()) "Executing Action Plan" else "Completed",
+                  isRunning = false,
+                  currentPhaseLabel = "Completed",
                   steps = allSteps,
+                  completedActions =
+                    (s.taskExecution.completedActions + fcResult.executedCalls.filter { it.succeeded }.map { it.summary })
+                      .takeLast(12),
+                  failedActions =
+                    (s.taskExecution.failedActions + fcResult.executedCalls.filter { !it.succeeded }.map { it.summary })
+                      .takeLast(12),
                 ),
             )
           )
@@ -1873,16 +1953,15 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
         val wantsOnlineFollowUp =
           fromVoice &&
-            decision.needsClarification &&
-            executableActions.isEmpty() &&
+            fcResult.needsClarification &&
             _uiState.value.micPermissionGranted &&
             _uiState.value.pendingConfirmation == null
         pendingFollowUpListenAfterSpeech = wantsOnlineFollowUp
         val queued =
           speakJarvisReply(
-            replyText = finalSpokenReply,
+            replyText = fcResult.spokenReply,
             userText = text,
-            isCommandExecution = executableActions.isNotEmpty(),
+            isCommandExecution = fcResult.executedCalls.isNotEmpty(),
             overrideGender = boundAliasGender,
           )
         if (wantsOnlineFollowUp && !queued) {
@@ -1902,31 +1981,128 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
           }
         }
 
-        if (executableActions.isNotEmpty()) {
-          runActionSequence(executableActions, prefix = "act")
-        } else {
-          JarvisForegroundService.setProcessingState(false)
-          _uiState.update { s ->
-            syncDerivedTabMirrors(
-              s.copy(
-                aiStage = if (s.isSpeaking) AiProcessingStage.RESPONDING else AiProcessingStage.IDLE,
-                taskExecution = s.taskExecution.copy(isRunning = false, currentPhaseLabel = "Completed"),
-              )
+        JarvisForegroundService.setProcessingState(false)
+        _uiState.update { s ->
+          syncDerivedTabMirrors(
+            s.copy(
+              aiStage = if (s.isSpeaking) AiProcessingStage.RESPONDING else AiProcessingStage.IDLE,
+              taskExecution = s.taskExecution.copy(isRunning = false, currentPhaseLabel = "Completed"),
             )
-          }
+          )
         }
         persistAsync()
       } catch (e: TimeoutCancellationException) {
         Log.e(TAG, "AI request timed out", e)
-        handleAiError(text, JarvisAiBrain.classifyUserFacingError(e, preferBengali))
+        val userErr = JarvisAiBrain.classifyUserFacingError(e, preferBengali)
+        VoicePipelineDiagnostics.updateTrace(
+          traceId = traceId,
+          apiRequestStatus = "TIMEOUT",
+          responseStatus = "ERROR",
+          errorDetail = userErr,
+        )
+        handleAiError(text, userErr)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "AI brain execution failed", e)
-        handleAiError(text, JarvisAiBrain.classifyUserFacingError(e, preferBengali))
+        val userErr = JarvisAiBrain.classifyUserFacingError(e, preferBengali)
+        VoicePipelineDiagnostics.updateTrace(
+          traceId = traceId,
+          apiRequestStatus = "ERROR",
+          responseStatus = "ERROR",
+          errorDetail = userErr,
+        )
+        handleAiError(text, userErr)
       }
     }
   }
+
+  private fun createAndroidFunctionExecutor(): JarvisAndroidFunctionExecutor =
+    JarvisAndroidFunctionExecutor(
+      nativeController = nativeController,
+      telemetryProvider = { _uiState.value.deviceTelemetry },
+      onAppLaunched = { label, pkg ->
+        conversationContext =
+          conversationContext.copy(
+            lastApp = label,
+            lastLaunchedPackage = pkg,
+            lastTopic = label,
+            pendingClarification = null,
+            ambiguousAppCandidates = emptyList(),
+          )
+        _uiState.update { s ->
+          syncDerivedTabMirrors(
+            s.copy(
+              deviceOperator =
+                s.deviceOperator.copy(
+                  lastLaunchedApp = label,
+                  lastTelegramStatus =
+                    if (label.equals("telegram", ignoreCase = true)) "Launched on Device"
+                    else s.deviceOperator.lastTelegramStatus,
+                )
+            )
+          )
+        }
+      },
+      onAmbiguousApps = { names ->
+        conversationContext =
+          conversationContext.copy(
+            pendingClarification = com.example.ai.ClarificationType.APP_LAUNCH,
+            ambiguousAppCandidates = names,
+          )
+      },
+      onYouTubeSearched = { query, label, pkg, status ->
+        conversationContext =
+          conversationContext.copy(
+            lastApp = if (pkg != null) "youtube" else conversationContext.lastApp,
+            lastLaunchedPackage = pkg ?: conversationContext.lastLaunchedPackage,
+            lastTopic = "youtube",
+            lastYouTubeQuery = query,
+            pendingClarification = null,
+          )
+        _uiState.update { s ->
+          syncDerivedTabMirrors(
+            s.copy(
+              deviceOperator =
+                s.deviceOperator.copy(
+                  lastLaunchedApp = label ?: s.deviceOperator.lastLaunchedApp,
+                  lastYouTubeQuery = query,
+                  lastYouTubeStatus = status,
+                )
+            )
+          )
+        }
+      },
+      onScreenSnapshot = { snap ->
+        _uiState.update { s ->
+          s.copy(deviceOperator = s.deviceOperator.copy(screenSnapshot = snap))
+        }
+      },
+      onRequestConfirmation = { pending ->
+        _uiState.update { s ->
+          s.copy(pendingConfirmation = pending)
+        }
+      },
+      onReadNotifications = {
+        val outcome = executePlannedAction(JarvisPlannedAction(PlannedActionType.NATIVE_READ_NOTIFICATIONS))
+        com.example.ai.FunctionExecutionResult(
+          functionName = JarvisFunctionCallingRegistry.FN_READ_DEVICE_STATUS,
+          args = mapOf("section" to "NOTIFICATIONS"),
+          succeeded = outcome.succeeded,
+          summary = outcome.summary,
+        )
+      },
+      onReadSms = {
+        val outcome = executePlannedAction(JarvisPlannedAction(PlannedActionType.NATIVE_READ_SMS))
+        com.example.ai.FunctionExecutionResult(
+          functionName = JarvisFunctionCallingRegistry.FN_READ_DEVICE_STATUS,
+          args = mapOf("section" to "SMS"),
+          succeeded = outcome.succeeded,
+          summary = outcome.summary,
+        )
+      },
+      onStopListening = { setPermanentMicrophoneEnabled(false) },
+    )
 
   private fun handleControlIntent(
     intent: AliasCommandIntent,
@@ -2036,7 +2212,11 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
-  private suspend fun runActionSequence(actions: List<JarvisPlannedAction>, prefix: String) {
+  private suspend fun runActionSequence(
+    actions: List<JarvisPlannedAction>,
+    prefix: String,
+    traceId: String? = null,
+  ) {
     JarvisForegroundService.setProcessingState(true)
     val followUpSpeechParts = mutableListOf<String>()
     for ((idx, action) in actions.withIndex()) {
@@ -2046,6 +2226,14 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
       val outcome = executePlannedAction(action)
       if (!outcome.spokenFeedback.isNullOrBlank()) {
         followUpSpeechParts.add(outcome.spokenFeedback)
+      }
+      if (traceId != null) {
+        VoicePipelineDiagnostics.updateTrace(
+          traceId = traceId,
+          selectedFunction = action.type.name,
+          functionArgs = action.target.ifBlank { action.queryOrCode },
+          executionResult = "${if (outcome.succeeded) "OK" else "FAILED"}: ${outcome.summary}",
+        )
       }
       if (outcome.succeeded) {
         VoicePipelineDiagnostics.updateCommandResult(
@@ -2960,6 +3148,28 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         speakJarvisReply(
           if (res.succeeded && preferBn) "জি স্যার, লেখাটি ইনপুট ফিল্ডে বসিয়ে দিয়েছি।"
           else if (preferBn) "স্যার, ইনপুট ফিল্ড পাওয়া যায়নি; লেখাটি ক্লিপবোর্ডে কপি করে দিয়েছি।"
+          else res.message
+        )
+      }
+
+      "NATIVE_PHONE_DIAL" -> {
+        val res = nativeController.openPhoneDialer(pending.target)
+        _uiState.update { s ->
+          s.copy(
+            pendingConfirmation = null,
+            taskExecution =
+              s.taskExecution.copy(
+                completedActions =
+                  if (res.succeeded) (s.taskExecution.completedActions + res.message).takeLast(12)
+                  else s.taskExecution.completedActions,
+                failedActions =
+                  if (!res.succeeded) (s.taskExecution.failedActions + res.message).takeLast(12)
+                  else s.taskExecution.failedActions,
+              ),
+          )
+        }
+        speakJarvisReply(
+          if (res.succeeded && preferBn) "জি স্যার, ${pending.target}-এর জন্য ডায়ালার খুলে দিয়েছি। কল বোতামে চাপ দিন।"
           else res.message
         )
       }

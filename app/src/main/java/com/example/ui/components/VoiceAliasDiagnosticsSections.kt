@@ -541,6 +541,23 @@ private fun VoicePipelineDiagnosticPanel() {
             snap.lastError ?: "None",
             valueColor = if (snap.lastError != null) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
           )
+          if (snap.recentTraces.isNotEmpty()) {
+            Spacer(modifier = Modifier.heightIn(min = 4.dp))
+            Text(
+              text = "Recent Request Traces (MIC → GEMINI → FN → TTS)",
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
+              color = JarvisColors.GoldBright,
+            )
+            snap.recentTraces.takeLast(3).reversed().forEach { trace ->
+              val hasErr = trace.errorDetail.isNotBlank()
+              DiagnosticMetricLine(
+                label = trace.transcript.ifBlank { "(utterance)" }.take(48),
+                value = trace.formattedCompact(),
+                valueColor = if (hasErr) Color(0xFFFCA5A5) else JarvisColors.TextPrimary,
+              )
+            }
+          }
           Text(
             text = "Security: API keys, App Check tokens, and private credentials are strictly redacted and never shown here.",
             fontSize = 8.5.sp,

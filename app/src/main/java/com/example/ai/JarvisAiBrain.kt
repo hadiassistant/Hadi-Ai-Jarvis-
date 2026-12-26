@@ -14,11 +14,15 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.FunctionCallPart
+import com.google.firebase.ai.type.FunctionResponsePart
+import com.google.firebase.ai.type.GenerateContentResponse
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -113,6 +117,19 @@ data class JarvisBrainDecision(
   val needsClarification: Boolean,
   val searchQuery: String = "",
   val actions: List<JarvisPlannedAction>,
+)
+
+/**
+ * Outcome returned by Gemini Function Calling mode after all declared Android functions
+ * have actually been executed and their real results returned back to Gemini.
+ */
+data class FunctionCallingBrainResult(
+  val spokenReply: String,
+  val relevantTabNumber: Int,
+  val modelName: String,
+  val executedCalls: List<FunctionExecutionResult>,
+  val needsClarification: Boolean = false,
+  val classification: String = "CONVERSATION",
 )
 
 /**
@@ -228,6 +245,33 @@ class JarvisAiBrain {
     )
   }
 
+  private val functionCallingSystemPrompt: Content = content("system") {
+    text(
+      """
+      You are JARVIS, the private personal AI assistant and real Android operator for a Bengali-speaking owner.
+      You operate seamlessly in natural conversation AND real device control using your declared tools (function calling).
+
+      === MODE A: NATURAL CONVERSATION & Q&A ===
+      - For greetings ("তুমি কেমন আছো?", "Hello"), general knowledge questions (science, history, geography, Islam, tech), stories, explanations, brainstorming, writing, coding help, or follow-up questions:
+        1. Reply directly in clear, natural, warm, intelligent prose suited for voice playback (NO markdown asterisks, bullets, or hashtags like `**`, `#`, `- `).
+        2. Do NOT call any device function unless the owner actually asked to control their phone or inspect device status.
+        3. Match the user's language naturally: polite Bengali addressing the owner as "স্যার" when asked in Bengali (or asked to explain in Bengali); clear English addressing as "Sir" when asked purely in English.
+        4. Use conversation history naturally for multi-turn follow-ups ("আরো সহজ করে বোঝাও", "উদাহরণ দাও", "এরপর কী হলো?", "tell me more").
+        5. Never stay silent on a valid question. Give complete, well-paced, accurate answers.
+        6. RELIGIOUS & FACTUAL INTEGRITY: Never invent Quranic verses, Arabic text, Hadith references, fake stats, or fake URLs. If uncertain, state the limitation honestly.
+
+      === MODE B: REAL ANDROID DEVICE CONTROL (FUNCTION CALLING) ===
+      - When the owner asks to open an app, search YouTube, change flashlight/volume/brightness, open Android settings, navigate/scroll/click/type via Accessibility, read device telemetry/SMS/notifications/clipboard, open a safe URL, stop listening, or prepare a message/call/sensitive action:
+        1. Call the appropriate declared function IMMEDIATELY.
+        2. Wait for the real Android execution result in the function response before telling the owner what happened.
+        3. HONESTY RULE: If the function response says `succeeded: false` (for example, an app is NOT installed, Accessibility is disabled, or permission is missing), tell the owner honestly and concisely why it failed. NEVER pretend an action succeeded when it failed!
+        4. AMBIGUITY: If `open_app` returns ambiguous candidates, ask a short clarifying question listing the candidates.
+        5. SAFETY & CONFIRMATION: For `prepare_message`, `prepare_phone_call`, or `request_sensitive_action`, the Android executor returns `requiresConfirmation: true` and presents a confirmation card to the owner. Tell the owner clearly that confirmation is required and it was NOT sent/executed automatically. Never execute payments, transfers, purchases, or bypass security screens.
+        6. Keep post-action replies concise, respectful, and natural.
+      """.trimIndent()
+    )
+  }
+
   private fun createModel(modelName: String, level: ThinkingLevel): GenerativeModel =
     Firebase.ai.generativeModel(
       modelName = modelName,
@@ -236,6 +280,18 @@ class JarvisAiBrain {
         generationConfig {
           responseMimeType = "application/json"
           responseSchema = decisionSchema
+          maxOutputTokens = 8192
+          thinkingConfig = thinkingConfig { thinkingLevel = level }
+        },
+    )
+
+  private fun createFunctionCallingModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+    Firebase.ai.generativeModel(
+      modelName = modelName,
+      systemInstruction = functionCallingSystemPrompt,
+      tools = listOf(JarvisFunctionCallingRegistry.tool),
+      generationConfig =
+        generationConfig {
           maxOutputTokens = 8192
           thinkingConfig = thinkingConfig { thinkingLevel = level }
         },
@@ -252,11 +308,19 @@ class JarvisAiBrain {
     )
 
   private val primaryModel by lazy {
-    createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
+    createModel(modelName = PRIMARY_MODEL_NAME, level = ThinkingLevel.LOW)
   }
 
   private val fallbackModel by lazy {
-    createModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
+    createModel(modelName = FALLBACK_MODEL_NAME, level = ThinkingLevel.MINIMAL)
+  }
+
+  private val functionCallingPrimaryModel by lazy {
+    createFunctionCallingModel(modelName = PRIMARY_MODEL_NAME, level = ThinkingLevel.LOW)
+  }
+
+  private val functionCallingFallbackModel by lazy {
+    createFunctionCallingModel(modelName = FALLBACK_MODEL_NAME, level = ThinkingLevel.MINIMAL)
   }
 
   private val searchSummaryModel by lazy { createSummaryModel() }
@@ -393,6 +457,187 @@ class JarvisAiBrain {
     return parseDecisionJson(rawJson, preferBengali = preferBengali)
   }
 
+  /**
+   * Upgraded natural-language conversational engine powered by **Gemini Function Calling**.
+   * Unlike the JSON-plan path, Android functions are executed BEFORE Gemini crafts its final
+   * spoken reply, and real execution results are sent back via [FunctionResponsePart] so the
+   * model NEVER claims an action succeeded when it actually failed.
+   */
+  suspend fun processInputWithFunctionCalling(
+    userText: String,
+    history: List<ChatMessageUi>,
+    telemetry: LiveDeviceTelemetry,
+    deviceOperator: DeviceOperatorState,
+    profile: CoreProfileSettings,
+    capturedNotifications: List<CapturedDeviceNotification>,
+    conversationContext: ConversationContext = ConversationContext(),
+    languageMode: SpeechLanguageMode = SpeechLanguageMode.BENGALI,
+    approvedMemories: List<com.example.model.UserApprovedMemory> = emptyList(),
+    activeAliases: List<com.example.model.AssistantAlias> = emptyList(),
+    responseMode: com.example.model.AssistantResponseMode = com.example.model.AssistantResponseMode.SMART,
+    romanticModeActive: Boolean = false,
+    functionExecutor: JarvisFunctionExecutor,
+    onStreamingHint: (String) -> Unit,
+    onFunctionExecuted: (FunctionExecutionResult) -> Unit = {},
+  ): FunctionCallingBrainResult {
+    val chatHistory =
+      history
+        .filter { !it.isError && !it.isStreaming && it.text.isNotBlank() }
+        .takeLast(16)
+        .map { msg ->
+          val role = if (msg.role == ChatMessageRole.USER) "user" else "model"
+          content(role) { text(msg.text) }
+        }
+
+    val liveContext =
+      buildLiveContextPrompt(
+        userText = userText,
+        telemetry = telemetry,
+        deviceOperator = deviceOperator,
+        profile = profile,
+        capturedNotifications = capturedNotifications,
+        conversationContext = conversationContext,
+        languageMode = languageMode,
+        approvedMemories = approvedMemories,
+        activeAliases = activeAliases,
+        responseMode = responseMode,
+        romanticModeActive = romanticModeActive,
+      )
+
+    onStreamingHint("জার্ভিস আপনার কথা বিশ্লেষণ করছে...")
+
+    val modelPairs =
+      listOf(
+        PRIMARY_MODEL_NAME to (functionCallingPrimaryModel to PRIMARY_TIMEOUT_MS),
+        FALLBACK_MODEL_NAME to (functionCallingFallbackModel to FALLBACK_TIMEOUT_MS),
+      )
+    var lastError: Exception? = null
+    for ((idx, pair) in modelPairs.withIndex()) {
+      val (modelName, modelConfig) = pair
+      val (model, timeoutMs) = modelConfig
+      var executedAnyFunction = false
+      try {
+        val chat = model.startChat(history = chatHistory)
+        val result =
+          runFunctionCallingLoop(
+            modelName = modelName,
+            initialSend = {
+              withTimeout(timeoutMs) { chat.sendMessage(liveContext) }
+            },
+            sendFunctionResponses = { responseParts ->
+              val fnContent =
+                content("function") {
+                  for (part in responseParts) {
+                    part(part)
+                  }
+                }
+              withTimeout(timeoutMs) { chat.sendMessage(fnContent) }
+            },
+            extractFunctionCalls = { resp -> resp.functionCalls },
+            extractText = { resp -> resp.text },
+            functionExecutor = functionExecutor,
+            onFunctionExecuted = { exec ->
+              executedAnyFunction = true
+              onFunctionExecuted(exec)
+            },
+            onStatusHint = onStreamingHint,
+          )
+        return result
+      } catch (e: CancellationException) {
+        if (e is TimeoutCancellationException) {
+          currentCoroutineContext().ensureActive()
+          // Only fail over to secondary model if we haven't already mutated device state!
+          if (idx == 0 && !executedAnyFunction) {
+            Log.w(TAG, "Function-calling primary model timed out; failing over to $FALLBACK_MODEL_NAME", e)
+            lastError = e
+            continue
+          }
+        }
+        throw e
+      } catch (e: Exception) {
+        if (idx == 0 && !executedAnyFunction && isTransientAiFailure(e)) {
+          Log.w(TAG, "Function-calling primary model transient error; failing over to $FALLBACK_MODEL_NAME", e)
+          lastError = e
+          continue
+        }
+        throw e
+      }
+    }
+    throw lastError ?: IllegalStateException("All Gemini models failed without returning a response.")
+  }
+
+  private fun buildLiveContextPrompt(
+    userText: String,
+    telemetry: LiveDeviceTelemetry,
+    deviceOperator: DeviceOperatorState,
+    profile: CoreProfileSettings,
+    capturedNotifications: List<CapturedDeviceNotification>,
+    conversationContext: ConversationContext,
+    languageMode: SpeechLanguageMode,
+    approvedMemories: List<com.example.model.UserApprovedMemory>,
+    activeAliases: List<com.example.model.AssistantAlias>,
+    responseMode: com.example.model.AssistantResponseMode,
+    romanticModeActive: Boolean,
+  ): String {
+    val telemetryContextBlock =
+      if (profile.shareTelemetryWithAi) {
+        val notifSummary =
+          if (capturedNotifications.isEmpty()) "None captured yet"
+          else capturedNotifications.take(4).joinToString("; ") { "${it.appLabel}: ${it.title} - ${it.text}" }
+        """
+        [REAL DEVICE TELEMETRY & PERMISSIONS]
+        Battery: ${if (telemetry.batteryAvailable) "${telemetry.batteryPercent}% (${telemetry.batteryChargeSource}, Health: ${telemetry.batteryHealth}, ${telemetry.batteryTempC}C)" else "Unavailable"}
+        Network: ${telemetry.networkType} (${if (telemetry.networkConnected) "Connected, Down ${telemetry.networkDownMbps} Mbps" else "Offline"})
+        Storage: ${telemetry.storageUsedGb.roundToInt()}/${telemetry.storageTotalGb.roundToInt()} GB
+        RAM: ${((telemetry.ramUsedGb * 10f).roundToInt() / 10f)}/${((telemetry.ramTotalGb * 10f).roundToInt() / 10f)} GB
+        CPU: ${telemetry.cpuInfo} | Display: ${telemetry.displayRefreshHz} Hz
+        Device: ${telemetry.deviceModel} (${telemetry.osVersion})
+        AccessibilityService: ${if (telemetry.accessibilityEnabled) "Enabled" else "Disabled"}
+        NotificationListener: ${if (telemetry.notificationListenerEnabled) "Enabled ($notifSummary)" else "Disabled"}
+        Termux: ${if (!telemetry.termuxInstalled) "Not Installed" else if (telemetry.termuxRunCommandGranted) "Installed + Authorized" else "Installed (RUN_COMMAND Permission Needed)"}
+        """.trimIndent()
+      } else {
+        """
+        [REAL DEVICE TELEMETRY & PERMISSIONS]
+        [Telemetry omitted per owner privacy preference; AccessibilityService: ${if (telemetry.accessibilityEnabled) "Enabled" else "Disabled"}, TermuxInstalled: ${telemetry.termuxInstalled}]
+        """.trimIndent()
+      }
+    val memoryBlock =
+      if (approvedMemories.isEmpty()) "None saved yet."
+      else approvedMemories.takeLast(12).joinToString(" | ") { "${it.key}: ${it.value}" }
+    val aliasBlock =
+      activeAliases.filter { it.enabled }.joinToString(", ") { it.name }.ifBlank { "JARVIS only" }
+
+    return """
+      [PERSONALITY & LANGUAGE DIRECTIVE]
+      PreferredSpeechMode: ${languageMode.name} (${languageMode.bcp47})
+      ReplyLanguageGuidance: ${if (languageMode == SpeechLanguageMode.ENGLISH) "Reply in English unless user used Bengali." else "Reply naturally in Bengali (বাংলা) addressing user as স্যার."}
+      ResponseMode: ${responseMode.label} (${responseMode.description})
+      ActiveAliases: JARVIS (permanent), $aliasBlock
+      RomanticModeExplicitlyRequested: $romanticModeActive (do NOT use romantic tone unless true!)
+      Mode: ${profile.personalityMode.label} — ${profile.personalityMode.promptDirective}
+
+      [USER-APPROVED PERSISTENT MEMORY]
+      $memoryBlock
+
+      [CONVERSATION CONTEXT]
+      ${conversationContext.toSummaryString()}
+
+      [ACCESSIBLE SCREEN ELEMENTS]
+      ${deviceOperator.screenSnapshot.toAiContextString()}
+
+      [REAL OPERATOR STATUS]
+      LastLaunchedApp: ${deviceOperator.lastLaunchedApp.ifBlank { "None" }}
+      LastYouTubeQuery: "${deviceOperator.lastYouTubeQuery}" (${deviceOperator.lastYouTubeStatus})
+      ActiveTermuxScript: ${deviceOperator.activeTermuxScript}
+
+      $telemetryContextBlock
+
+      [USER INPUT]
+      $userText
+      """.trimIndent()
+  }
+
   suspend fun summarizeSearchResults(
     userQuery: String,
     sources: List<SearchSourceResult>,
@@ -434,6 +679,110 @@ class JarvisAiBrain {
   }
 
   companion object {
+    const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
+    const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
+
+    /**
+     * Factual evaluation of Gemini Live API in Firebase AI BoM 35.1.0 (`firebase-ai:18.1.0`):
+     * `LiveGenerativeModel` and `LiveSession.startAudioConversation()` exist in the SDK,
+     * but Live API replaces the preserved Aoede TTS (`gemini-3.1-flash-tts-preview`) + Voice Manager
+     * assets (`101.mp3`, custom female upload) with bidirectional native audio streaming subject
+     * to preview model/region quotas. Keeping AudioRecord pre-roll + Gemini STT + Function Calling
+     * + Aoede TTS preserves all user assets, echo guard, Bengali transcript logs, and confirmation gates.
+     */
+    const val LIVE_API_EVALUATION_NOTE =
+      "Evaluated firebase-ai:18.1.0 LiveGenerativeModel/LiveSession: kept AudioRecord pre-roll + Gemini STT + Function Calling + Aoede TTS to preserve Voice Manager assets, echo guard, confirmation gates, and full diagnostics."
+
+    /**
+     * Executes a bounded Gemini Function Calling loop (pure & unit-testable).
+     * Runs each requested function via [functionExecutor], sends real [FunctionResponsePart]
+     * outcomes back to the model, and returns the final grounded text reply.
+     */
+    suspend fun <T> runFunctionCallingLoop(
+      modelName: String,
+      initialSend: suspend () -> T,
+      sendFunctionResponses: suspend (List<FunctionResponsePart>) -> T,
+      extractFunctionCalls: (T) -> List<FunctionCallPart>,
+      extractText: (T) -> String?,
+      functionExecutor: JarvisFunctionExecutor,
+      maxRounds: Int = JarvisFunctionCallingRegistry.MAX_FUNCTION_CALL_ROUNDS,
+      onFunctionExecuted: (FunctionExecutionResult) -> Unit = {},
+      onStatusHint: (String) -> Unit = {},
+    ): FunctionCallingBrainResult {
+      val executed = mutableListOf<FunctionExecutionResult>()
+      var response = initialSend()
+      var round = 0
+      while (round < maxRounds) {
+        val calls = extractFunctionCalls(response)
+        if (calls.isEmpty()) break
+        round++
+        val responseParts = mutableListOf<FunctionResponsePart>()
+        for (call in calls) {
+          val args = JarvisFunctionCallingRegistry.extractStringArgs(call)
+          onStatusHint("কাজ কার্যকর হচ্ছে: ${call.name}")
+          val execResult =
+            if (!JarvisFunctionCallingRegistry.isKnownFunction(call.name)) {
+              FunctionExecutionResult(
+                functionName = call.name,
+                args = args,
+                succeeded = false,
+                summary = "Unknown or unsupported function '${call.name}'.",
+                responseFields = mapOf("error" to "UNSUPPORTED_FUNCTION"),
+              )
+            } else {
+              try {
+                functionExecutor.execute(call.name, args)
+              } catch (e: CancellationException) {
+                throw e
+              } catch (e: Exception) {
+                FunctionExecutionResult(
+                  functionName = call.name,
+                  args = args,
+                  succeeded = false,
+                  summary = "Execution failed: ${e.message ?: e::class.simpleName}",
+                  responseFields = mapOf("error" to (e::class.simpleName ?: "ERROR")),
+                )
+              }
+            }
+          executed.add(execResult)
+          onFunctionExecuted(execResult)
+          responseParts.add(execResult.toFunctionResponsePart(callId = call.id))
+        }
+        response = sendFunctionResponses(responseParts)
+      }
+
+      val finalText = extractText(response)?.trim().orEmpty()
+      val resolvedReply =
+        if (finalText.isNotBlank()) {
+          finalText
+        } else if (executed.isNotEmpty()) {
+          // Honest fallback summary directly from real execution outcomes (never fake success!)
+          executed.joinToString(" ") { it.summary }
+        } else {
+          throw IllegalStateException("Gemini returned an empty response.")
+        }
+
+      val lastCall = executed.lastOrNull()
+      val tabNum =
+        if (lastCall != null) JarvisFunctionCallingRegistry.mapToTabNumber(lastCall.functionName, lastCall.args)
+        else 10
+      val classification =
+        when {
+          executed.any { it.requiresConfirmation } -> "SENSITIVE_CONFIRM"
+          executed.isNotEmpty() -> "COMMAND"
+          else -> "CONVERSATION"
+        }
+
+      return FunctionCallingBrainResult(
+        spokenReply = resolvedReply,
+        relevantTabNumber = tabNum,
+        modelName = modelName,
+        executedCalls = executed,
+        needsClarification = executed.any { !it.succeeded && it.responseFields["ambiguous"] == true },
+        classification = classification,
+      )
+    }
+
     fun isTransientFailure(e: Throwable): Boolean {
       if (e is RequestTimeoutException || e is QuotaExceededException) return true
       if (e is ServerException) {
