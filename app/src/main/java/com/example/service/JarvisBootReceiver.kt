@@ -38,7 +38,12 @@ class JarvisBootReceiver : BroadcastReceiver() {
       postResumePromptNotification(context)
     } else {
       try {
-        JarvisForegroundService.start(context)
+        val restoredMode = getPersistedOperatingMode(context)
+        JarvisForegroundService.start(
+          context = context,
+          continuousCommandMode = restoredMode == ListeningOperatingMode.CONTINUOUS_COMMAND,
+          operatingMode = restoredMode,
+        )
       } catch (_: Throwable) {
         prefs.edit().putBoolean(KEY_PENDING_RESUME_AFTER_BOOT, true).apply()
         postResumePromptNotification(context)
@@ -93,6 +98,7 @@ class JarvisBootReceiver : BroadcastReceiver() {
     const val KEY_BG_SERVICE_ENABLED = "bg_service_enabled"
     const val KEY_START_ON_BOOT = "start_on_boot"
     const val KEY_PENDING_RESUME_AFTER_BOOT = "pending_resume_after_boot"
+    const val KEY_OPERATING_MODE = "operating_mode"
 
     fun consumePendingResumeAfterBoot(context: Context): Boolean {
       val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -108,6 +114,25 @@ class JarvisBootReceiver : BroadcastReceiver() {
         .edit()
         .putBoolean(KEY_BG_SERVICE_ENABLED, enabled)
         .apply()
+    }
+
+    fun setPersistedOperatingMode(context: Context, mode: ListeningOperatingMode) {
+      val resolved = JarvisForegroundService.resolveBackgroundListeningMode(mode)
+      context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_OPERATING_MODE, resolved.name)
+        .apply()
+    }
+
+    fun getPersistedOperatingMode(context: Context): ListeningOperatingMode {
+      val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_OPERATING_MODE, null)
+      val parsed = ListeningOperatingMode.entries.firstOrNull { it.name == raw }
+      return if (parsed == ListeningOperatingMode.WAKE_WORD) {
+        ListeningOperatingMode.WAKE_WORD
+      } else {
+        ListeningOperatingMode.CONTINUOUS_COMMAND
+      }
     }
   }
 }

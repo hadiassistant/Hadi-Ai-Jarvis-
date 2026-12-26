@@ -933,8 +933,9 @@ class ExampleUnitTest {
     // Verify default Always Listening settings & honest states exist
     val prof = com.example.model.CoreProfileSettings()
     assertFalse(prof.alwaysListeningEnabled)
-    assertFalse(prof.continuousCommandMode)
-    assertEquals(com.example.service.ListeningOperatingMode.WAKE_WORD, prof.listeningMode)
+    assertTrue(prof.continuousCommandMode)
+    assertEquals(com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND, prof.listeningMode)
+    assertFalse(prof.listeningMode.requiresWakeWord)
     assertEquals(0.55f, prof.wakeWordConfidenceThreshold, 0.001f)
     assertTrue(com.example.service.BackgroundListeningState.entries.size >= 6)
     assertEquals(
@@ -1213,13 +1214,13 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun foregroundServiceDefaultsToPrivacySafeWakeWordMode() {
-    assertFalse(com.example.service.JarvisForegroundService.continuousCommandMode.value)
+  fun foregroundServiceDefaultsToDirectContinuousCommandMode() {
+    assertTrue(com.example.service.JarvisForegroundService.continuousCommandMode.value)
     assertEquals(
-      com.example.service.ListeningOperatingMode.WAKE_WORD,
+      com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
       com.example.service.JarvisForegroundService.operatingMode.value,
     )
-    assertTrue(com.example.service.JarvisForegroundService.operatingMode.value.requiresWakeWord)
+    assertFalse(com.example.service.JarvisForegroundService.operatingMode.value.requiresWakeWord)
   }
 
   @Test
@@ -2714,5 +2715,287 @@ class ExampleUnitTest {
         minConfidence = 0.65f,
       )
     assertTrue(noiseTalk is com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.Rejected)
+  }
+
+  @Test
+  fun pcmAssemblerRejectsPureDigitalSilenceAndValidatesWavHeader() {
+    val assembler =
+      com.example.audio.PcmPreRollUtteranceAssembler(
+        sampleRateHz = 16_000,
+        preRollMs = 256L,
+        triggerHoldMs = 128L,
+        endSilenceMs = 192L,
+        maxUtteranceMs = 4000L,
+        minVoicedMs = 128L,
+      )
+    val zeroFrame = ShortArray(1024)
+    repeat(4) {
+      org.junit.Assert.assertNull(assembler.processFrame(zeroFrame, zeroFrame.size, isSpeechLike = true))
+    }
+    var emittedZero: com.example.audio.CapturedPcmUtterance? = null
+    repeat(6) {
+      emittedZero = emittedZero ?: assembler.processFrame(zeroFrame, zeroFrame.size, isSpeechLike = false)
+    }
+    org.junit.Assert.assertNull("Pure zero-energy PCM must never emit a WAV for Gemini", emittedZero)
+
+    // Non-zero speech-like sine wave (~450 RMS)
+    val speechFrame =
+      ShortArray(1024) { i ->
+        (kotlin.math.sin(2.0 * kotlin.math.PI * 300.0 * i / 16_000.0) * 650.0).toInt().toShort()
+      }
+    repeat(3) {
+      assembler.processFrame(zeroFrame, zeroFrame.size, isSpeechLike = false)
+    }
+    repeat(5) {
+      org.junit.Assert.assertNull(assembler.processFrame(speechFrame, speechFrame.size, isSpeechLike = true))
+    }
+    var validUtt: com.example.audio.CapturedPcmUtterance? = null
+    repeat(6) {
+      validUtt = validUtt ?: assembler.processFrame(zeroFrame, zeroFrame.size, isSpeechLike = false)
+    }
+    val utt = requireNotNull(validUtt)
+    assertTrue(com.example.audio.PcmPreRollUtteranceAssembler.isValidPcmWav(utt.wavBytes, expectedSampleRateHz = 16_000))
+    assertTrue("Expected positive RMS, got ${utt.rms}", utt.rms > 100.0)
+    assertTrue("Expected positive peak, got ${utt.peakAmplitude}", utt.peakAmplitude >= 600)
+    assertTrue("Corrupt header must fail validation", !com.example.audio.PcmPreRollUtteranceAssembler.isValidPcmWav(ByteArray(1200) { 1 }))
+  }
+
+  @Test
+  fun vadDetectsRealWorldModerateSpeechRmsWithoutAgc() {
+    // Typical arm's-length speech on VOICE_RECOGNITION without hardware AGC (~460 RMS)
+    val moderateSpeech =
+      ShortArray(1024) { i ->
+        (kotlin.math.sin(2.0 * kotlin.math.PI * 400.0 * i / 16_000.0) * 650.0).toInt().toShort()
+      }
+    val metrics = com.example.service.LocalAudioWakeEngine.analyzePcmFrame(moderateSpeech, moderateSpeech.size)
+    assertTrue("Expected moderate RMS ~460, got ${metrics.rms}", metrics.rms in 400.0..520.0)
+    assertTrue("Expected peak ~650, got ${metrics.peakAmplitude}", metrics.peakAmplitude in 640..660)
+    assertTrue(
+      "Moderate speech should trigger calibrated 320 RMS threshold",
+      com.example.service.LocalAudioWakeEngine.isSpeechLikeFrame(metrics, thresholdRms = 320.0),
+    )
+
+    val pureZero = com.example.service.LocalAudioWakeEngine.analyzePcmFrame(ShortArray(1024), 1024)
+    assertEquals(0, pureZero.peakAmplitude)
+    assertFalse(com.example.service.LocalAudioWakeEngine.isSpeechLikeFrame(pureZero, thresholdRms = 320.0))
+  }
+
+  @Test
+  fun geminiAudioTranscriberRejectsCorruptWavAndDiagnosticsRedactsSecrets() =
+    kotlinx.coroutines.runBlocking {
+      com.example.service.VoicePipelineDiagnostics.resetForTesting()
+      val transcriber = com.example.audio.GeminiAudioTranscriber()
+      val shortRes = transcriber.transcribe(ByteArray(44), com.example.model.SpeechLanguageMode.BENGALI)
+      assertTrue(shortRes is com.example.audio.AudioTranscriptionResult.Failed)
+      assertEquals("AUDIO_TOO_SHORT", (shortRes as com.example.audio.AudioTranscriptionResult.Failed).reasonCode)
+
+      val corruptRes = transcriber.transcribe(ByteArray(2048) { 0x42 }, com.example.model.SpeechLanguageMode.ENGLISH)
+      assertTrue(corruptRes is com.example.audio.AudioTranscriptionResult.Failed)
+      assertEquals("INVALID_WAV", (corruptRes as com.example.audio.AudioTranscriptionResult.Failed).reasonCode)
+
+      val redacted =
+        com.example.service.VoicePipelineDiagnostics.sanitize(
+          "err key=AIzaSyDummySecretValue1234567890 Bearer abcdef.12345 debug_secret=myTokenXYZ"
+        )
+      assertFalse("AIza" in redacted)
+      assertFalse("abcdef.12345" in redacted)
+      assertFalse("myTokenXYZ" in redacted)
+      assertTrue("[REDACTED]" in redacted)
+      com.example.service.VoicePipelineDiagnostics.resetForTesting()
+    }
+
+  @Test
+  fun bengaliEnglishAndMixedCommandsRouteProperlyToAppsAndQuestions() {
+    val telemetry = LiveDeviceTelemetry()
+    val ctx = com.example.ai.ConversationContext()
+
+    val ytBn =
+      com.example.ai.OfflineCommandProcessor.tryHandle(
+        text = "YouTube খোলো",
+        telemetry = telemetry,
+        context = ctx,
+        languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+      )
+    assertTrue(ytBn.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_APP, ytBn.actions.firstOrNull()?.type)
+    assertEquals("youtube", ytBn.actions.firstOrNull()?.target?.lowercase())
+
+    val ytEn =
+      com.example.ai.OfflineCommandProcessor.tryHandle(
+        text = "Open YouTube",
+        telemetry = telemetry,
+        context = ctx,
+        languageMode = com.example.model.SpeechLanguageMode.ENGLISH,
+      )
+    assertTrue(ytEn.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_APP, ytEn.actions.firstOrNull()?.type)
+    assertEquals("youtube", ytEn.actions.firstOrNull()?.target?.lowercase())
+
+    val tgBn =
+      com.example.ai.OfflineCommandProcessor.tryHandle(
+        text = "Telegram খোলো",
+        telemetry = telemetry,
+        context = ctx,
+        languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+      )
+    assertTrue(tgBn.handledLocally)
+    assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_APP, tgBn.actions.firstOrNull()?.type)
+    assertEquals("telegram", tgBn.actions.firstOrNull()?.target?.lowercase())
+
+    // Open-ended question/story must NOT be swallowed as a local app command
+    val story =
+      com.example.ai.OfflineCommandProcessor.tryHandle(
+        text = "Tell me a short story about space exploration",
+        telemetry = telemetry,
+        context = ctx,
+        languageMode = com.example.model.SpeechLanguageMode.ENGLISH,
+      )
+    assertFalse(story.handledLocally)
+  }
+
+  @Test
+  fun voicePipelineDiagnosticsTracksEightDisplayStagesAndFields() {
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+    com.example.service.VoicePipelineDiagnostics.record(
+      com.example.service.VoicePipelineState.MIC_CAPTURE_ACTIVE,
+      "16000Hz src=VOICE_RECOGNITION",
+    )
+    com.example.service.VoicePipelineDiagnostics.recordUtteranceReady(
+      sampleCount = 24_000,
+      preRollSamples = 16_000,
+      wavBytes = 48_044,
+      rms = 445.0,
+      peak = 720,
+      voicedDurationMs = 500L,
+    )
+    com.example.service.VoicePipelineDiagnostics.updateModelStatus("gemini-4-hydrogen", "OK (320ms)")
+    com.example.service.VoicePipelineDiagnostics.record(
+      com.example.service.VoicePipelineState.TRANSCRIPT_RECEIVED,
+      "YouTube খোলো",
+    )
+    com.example.service.VoicePipelineDiagnostics.record(
+      com.example.service.VoicePipelineState.INTENT_ROUTED,
+      "LOCAL_COMMAND: NATIVE_OPEN_APP",
+    )
+    com.example.service.VoicePipelineDiagnostics.updateCommandResult(
+      "NATIVE_OPEN_APP(youtube) -> Launched YouTube",
+      succeeded = true,
+    )
+    com.example.service.VoicePipelineDiagnostics.updateAoedeStatus("COMPLETED (Aoede, 1/1)")
+    com.example.service.VoicePipelineDiagnostics.record(
+      com.example.service.VoicePipelineState.VOICE_PIPELINE_ERROR,
+      "Later transient warning",
+    )
+
+    val snap = com.example.service.VoicePipelineDiagnostics.snapshot.value
+    assertEquals(com.example.service.VoicePipelineState.VOICE_PIPELINE_ERROR, snap.currentStage)
+    assertEquals(com.example.service.VoicePipelineState.INTENT_ROUTED, snap.lastSuccessfulStage)
+    assertEquals(24_000, snap.lastUtteranceSampleCount)
+    assertEquals(16_000, snap.lastUtterancePreRollSamples)
+    assertEquals(48_044, snap.lastWavByteCount)
+    assertEquals("YouTube খোলো", snap.lastTranscript)
+    assertEquals("gemini-4-hydrogen", snap.lastModelName)
+    assertEquals("OK (320ms)", snap.lastModelStatus)
+    assertEquals("NATIVE_OPEN_APP(youtube) -> Launched YouTube", snap.lastCommandAndResult)
+    assertEquals("COMPLETED (Aoede, 1/1)", snap.aoedePlaybackStatus)
+    assertEquals("Later transient warning", snap.lastError)
+    assertEquals(8, com.example.service.PipelineDisplayStage.entries.size)
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+  }
+
+  @Test
+  fun manualMicResolvesToContinuousCommandAndDirectRequestsWorkWithoutWakeWord() {
+    // 1. MANUAL_MIC must map to CONTINUOUS_COMMAND (never WAKE_WORD)
+    assertEquals(
+      com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+      com.example.service.JarvisForegroundService.resolveBackgroundListeningMode(
+        com.example.service.ListeningOperatingMode.MANUAL_MIC
+      ),
+    )
+    assertEquals(
+      com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+      com.example.service.JarvisForegroundService.resolveBackgroundListeningMode(
+        com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND
+      ),
+    )
+    // Explicit WAKE_WORD stays WAKE_WORD
+    assertEquals(
+      com.example.service.ListeningOperatingMode.WAKE_WORD,
+      com.example.service.JarvisForegroundService.resolveBackgroundListeningMode(
+        com.example.service.ListeningOperatingMode.WAKE_WORD
+      ),
+    )
+
+    // 2. Direct Bengali & English commands accepted WITHOUT wake word
+    val directCommands =
+      listOf(
+        "YouTube খোলো" to "youtube",
+        "Open YouTube" to "youtube",
+        "Telegram খোলো" to "telegram",
+        "Open Telegram" to "telegram",
+        "ChatGPT খোলো" to "chatgpt",
+        "Gemini খোলো" to "gemini",
+      )
+    val telemetry = LiveDeviceTelemetry()
+    val ctx = com.example.ai.ConversationContext()
+    for ((spoken, expectedTarget) in directCommands) {
+      val emitted =
+        com.example.service.JarvisForegroundService.evaluateTranscriptForEmit(
+          transcript = spoken,
+          verifyWakeWord = false,
+          aliases = emptyList(),
+          minConfidence = 0.55f,
+        )
+      assertTrue(
+        "Expected EmitCommand without wake word for '$spoken'",
+        emitted is com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.EmitCommand,
+      )
+      val decision =
+        com.example.ai.OfflineCommandProcessor.tryHandle(
+          text = spoken,
+          telemetry = telemetry,
+          context = ctx,
+          languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+        )
+      assertTrue("Expected local app launch handling for '$spoken'", decision.handledLocally)
+      assertEquals(com.example.ai.PlannedActionType.NATIVE_OPEN_APP, decision.actions.firstOrNull()?.type)
+      assertEquals(expectedTarget, decision.actions.firstOrNull()?.target?.lowercase())
+    }
+
+    // 3. Direct Bengali & English questions route to Gemini AI Brain (not swallowed locally)
+    val geminiPrompts =
+      listOf(
+        "বাংলাদেশের রাজধানী কী?",
+        "আমাকে একটি গল্প বলো।",
+        "Explain gravity in Bengali.",
+      )
+    for (prompt in geminiPrompts) {
+      val emitted =
+        com.example.service.JarvisForegroundService.evaluateTranscriptForEmit(
+          transcript = prompt,
+          verifyWakeWord = false,
+          aliases = emptyList(),
+          minConfidence = 0.55f,
+        )
+      assertTrue(emitted is com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.EmitCommand)
+      val local =
+        com.example.ai.OfflineCommandProcessor.tryHandle(
+          text = prompt,
+          telemetry = telemetry,
+          context = ctx,
+          languageMode = com.example.model.SpeechLanguageMode.BENGALI,
+        )
+      assertFalse("Expected '$prompt' to route to Gemini AI Brain", local.handledLocally)
+    }
+
+    // 4. Explicitly selected WAKE_WORD mode still rejects non-wake speech
+    val rejectedInWakeMode =
+      com.example.service.JarvisForegroundService.evaluateTranscriptForEmit(
+        transcript = "YouTube খোলো",
+        verifyWakeWord = true,
+        aliases = emptyList(),
+        minConfidence = 0.55f,
+      )
+    assertTrue(rejectedInWakeMode is com.example.service.JarvisForegroundService.Companion.TranscriptRouteDecision.Rejected)
   }
 }

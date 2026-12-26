@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -20,6 +21,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
@@ -46,6 +49,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.AssistantResponseMode
 import com.example.model.DiagnosticHealthStatus
 import com.example.model.ShowroomUiState
@@ -53,6 +57,8 @@ import com.example.model.VoiceGender
 import com.example.model.VoiceProfile
 import com.example.model.VoiceProviderKind
 import com.example.model.isValidAuthorizedVoiceId
+import com.example.service.PipelineDisplayStage
+import com.example.service.VoicePipelineDiagnostics
 import com.example.ui.theme.JarvisColors
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
@@ -407,7 +413,165 @@ fun VoiceAliasDiagnosticsSections(
           }
         }
       }
+      // Live Expandable Voice-Pipeline Diagnostic Panel (zero secrets exposed)
+      VoicePipelineDiagnosticPanel()
     }
+  }
+}
+
+@Composable
+private fun VoicePipelineDiagnosticPanel() {
+  var expanded by remember { mutableStateOf(false) }
+  val snap by VoicePipelineDiagnostics.snapshot.collectAsStateWithLifecycle()
+  val health = snap.captureHealth
+
+  Surface(
+    shape = RoundedCornerShape(12.dp),
+    color = Color(0xFF1A140A),
+    border = BorderStroke(0.9.dp, JarvisColors.GoldPrimary.copy(alpha = 0.6f)),
+    modifier = Modifier.fillMaxWidth().testTag("voice_pipeline_diagnostic_panel"),
+  ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable { expanded = !expanded }
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag("voice_pipeline_diagnostic_toggle"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "LIVE VOICE PIPELINE DIAGNOSTICS",
+            fontFamily = JetBrainsMonoFontFamily,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = JarvisColors.SolarFilament,
+          )
+          Text(
+            text =
+              "State: ${snap.currentStage?.name ?: "IDLE"} • Last OK: ${snap.lastSuccessfulStage?.name ?: "NONE"}",
+            fontFamily = JetBrainsMonoFontFamily,
+            fontSize = 9.sp,
+            color = JarvisColors.TextSecondary,
+          )
+        }
+        Icon(
+          imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+          contentDescription = if (expanded) "Collapse pipeline diagnostics" else "Expand pipeline diagnostics",
+          tint = JarvisColors.GoldBright,
+        )
+      }
+
+      AnimatedVisibility(visible = expanded) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+          verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          // 8-stage pipeline status list
+          Text(
+            text = "Stage Flow (Live)",
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = JarvisColors.GoldBright,
+          )
+          PipelineDisplayStage.entries.forEach { stage ->
+            val stText = snap.stageStatuses[stage] ?: "PENDING"
+            val stColor =
+              when {
+                stText.startsWith("ERROR") || stText.startsWith("FAILED") || stText == "NO_PERMISSION" -> Color(0xFFFCA5A5)
+                stText.startsWith("OK") || stText.startsWith("ACTIVE") || stText.startsWith("COMPLETED") || stText.startsWith("PLAYING") -> Color(0xFF86EFAC)
+                stText.startsWith("SILENT") || stText.startsWith("SKIPPED") || stText.startsWith("STOPPED") -> JarvisColors.AmberWarm
+                else -> JarvisColors.TextSecondary
+              }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text(
+                text = stage.label,
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = JarvisColors.TextPrimary,
+                modifier = Modifier.width(126.dp),
+              )
+              Text(
+                text = stText,
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 8.5.sp,
+                color = stColor,
+                modifier = Modifier.weight(1f),
+              )
+            }
+          }
+
+          Spacer(modifier = Modifier.heightIn(min = 4.dp))
+          DiagnosticMetricLine("Listening Mode", snap.listeningModeLabel)
+          DiagnosticMetricLine(
+            "Wake Word Required",
+            if (snap.wakeWordRequired) "YES" else "NO",
+            valueColor = if (snap.wakeWordRequired) JarvisColors.AmberWarm else Color(0xFF86EFAC),
+          )
+          DiagnosticMetricLine("App Check", snap.appCheckStatus)
+          DiagnosticMetricLine(
+            "Audio Capture",
+            "${health.audioSourceLabel} • ${health.sampleRateHz}Hz/${health.channelLabel}/${health.formatLabel} • reads=${health.framesRead} (${health.totalSamplesRead}s) zero=${health.zeroLengthReadCount} err=${health.readErrorCount}",
+          )
+          DiagnosticMetricLine(
+            "Audio Levels",
+            "rms=${"%.1f".format(health.lastRms)} pk=${health.lastPeakAmplitude} dB=${"%.1f".format(health.lastDb)} thr=${"%.0f".format(health.activeVadThresholdRms)} silence=${health.silenceDurationMs}ms silent=${health.silentInputDetected}",
+          )
+          DiagnosticMetricLine(
+            "Last Utterance",
+            "samples=${snap.lastUtteranceSampleCount} (pre=${snap.lastUtterancePreRollSamples}) • wav=${snap.lastWavByteCount}B • rms=${"%.1f".format(snap.lastUtteranceRms)} pk=${snap.lastUtterancePeak}",
+          )
+          DiagnosticMetricLine("Transcription", snap.lastTranscript.ifBlank { "—" })
+          DiagnosticMetricLine(
+            "Model Status",
+            if (snap.lastModelName.isBlank()) snap.lastModelStatus else "${snap.lastModelName}: ${snap.lastModelStatus}",
+          )
+          DiagnosticMetricLine("Intent Route", snap.lastRoutingDestination.ifBlank { "—" })
+          DiagnosticMetricLine("Last Command", snap.lastCommandAndResult.ifBlank { "—" })
+          DiagnosticMetricLine("Aoede Playback", snap.aoedePlaybackStatus)
+          DiagnosticMetricLine(
+            "Last Error",
+            snap.lastError ?: "None",
+            valueColor = if (snap.lastError != null) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
+          )
+          Text(
+            text = "Security: API keys, App Check tokens, and private credentials are strictly redacted and never shown here.",
+            fontSize = 8.5.sp,
+            color = JarvisColors.TextSecondary,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun DiagnosticMetricLine(
+  label: String,
+  value: String,
+  valueColor: Color = JarvisColors.TextPrimary,
+) {
+  Column(modifier = Modifier.fillMaxWidth()) {
+    Text(
+      text = label,
+      fontFamily = JetBrainsMonoFontFamily,
+      fontSize = 8.5.sp,
+      fontWeight = FontWeight.Bold,
+      color = JarvisColors.GoldBright,
+    )
+    Text(
+      text = value,
+      fontFamily = JetBrainsMonoFontFamily,
+      fontSize = 8.5.sp,
+      color = valueColor,
+    )
   }
 }
 

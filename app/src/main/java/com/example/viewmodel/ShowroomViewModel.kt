@@ -245,10 +245,10 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     val pendingBootResume = JarvisBootReceiver.consumePendingResumeAfterBoot(application)
     val initProf = _uiState.value.profileSettings
     val initBgMode =
-      if (initProf.listeningMode.runsInBackgroundService) initProf.listeningMode
-      else ListeningOperatingMode.WAKE_WORD
+      JarvisForegroundService.resolveBackgroundListeningMode(initProf.listeningMode)
     JarvisForegroundService.setActiveAliases(_uiState.value.aliases)
     JarvisForegroundService.setOperatingMode(initBgMode)
+    JarvisBootReceiver.setPersistedOperatingMode(application, initBgMode)
     JarvisForegroundService.setWakeWordThreshold(initProf.wakeWordConfidenceThreshold)
     if ((initProf.backgroundServiceEnabled || pendingBootResume) &&
       _uiState.value.micPermissionGranted
@@ -585,11 +585,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         return
       }
       val desiredMode =
-        if (_uiState.value.profileSettings.listeningMode.runsInBackgroundService) {
-          _uiState.value.profileSettings.listeningMode
-        } else {
-          ListeningOperatingMode.WAKE_WORD
-        }
+        JarvisForegroundService.resolveBackgroundListeningMode(_uiState.value.profileSettings.listeningMode)
       JarvisForegroundService.setExternalMicInUse(false)
       actuallyEnabled =
         JarvisForegroundService.start(
@@ -609,6 +605,12 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     val syncedVisibleOn =
       if (actuallyEnabled) JarvisForegroundService.userVisibleMicOn.value else false
     _uiState.update {
+      val resolvedOnMode =
+        if (actuallyEnabled) {
+          JarvisForegroundService.resolveBackgroundListeningMode(it.profileSettings.listeningMode)
+        } else {
+          it.profileSettings.listeningMode
+        }
       it.copy(
         micStatusMessage =
           if (!enabled) null
@@ -622,12 +624,10 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
             backgroundServiceEnabled = actuallyEnabled,
             alwaysListeningEnabled = actuallyEnabled,
             startOnBootEnabled = if (!actuallyEnabled) false else it.profileSettings.startOnBootEnabled,
-            listeningMode =
-              if (actuallyEnabled && !it.profileSettings.listeningMode.runsInBackgroundService) {
-                ListeningOperatingMode.WAKE_WORD
-              } else {
-                it.profileSettings.listeningMode
-              },
+            listeningMode = resolvedOnMode,
+            continuousCommandMode =
+              if (actuallyEnabled) resolvedOnMode == ListeningOperatingMode.CONTINUOUS_COMMAND
+              else it.profileSettings.continuousCommandMode,
           )
       )
     }
@@ -644,6 +644,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
   fun setListeningOperatingMode(mode: com.example.service.ListeningOperatingMode) {
     JarvisForegroundService.setOperatingMode(mode)
+    JarvisBootReceiver.setPersistedOperatingMode(getApplication(), mode)
     JarvisForegroundService.setActiveAliases(_uiState.value.aliases)
     val isContinuous = mode == com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND
     if (!mode.runsInBackgroundService) {
@@ -1452,11 +1453,20 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     queueAdd: Boolean = false,
   ): Boolean {
     val s = _uiState.value
-    if (!s.ttsEnabled || replyText.isBlank()) return false
+    if (!s.ttsEnabled || replyText.isBlank()) {
+      VoicePipelineDiagnostics.updateAoedeStatus(if (!s.ttsEnabled) "DISABLED (TTS toggle OFF)" else "SKIPPED (empty reply)")
+      return false
+    }
     // Respect SMART / VOICE / SILENT response modes
     when (s.responseMode) {
-      AssistantResponseMode.SILENT -> return false
-      AssistantResponseMode.SMART -> if (isCommandExecution && replyText.length < 42) return false
+      AssistantResponseMode.SILENT -> {
+        VoicePipelineDiagnostics.updateAoedeStatus("SKIPPED (SILENT response mode)")
+        return false
+      }
+      AssistantResponseMode.SMART -> if (isCommandExecution && replyText.length < 42) {
+        VoicePipelineDiagnostics.updateAoedeStatus("SKIPPED (SMART mode short confirmation)")
+        return false
+      }
       AssistantResponseMode.VOICE -> Unit
     }
     val chosenGender = overrideGender ?: s.voiceGender
@@ -1719,6 +1729,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       try {
         val snap = _uiState.value
+        VoicePipelineDiagnostics.updateModelStatus("gemini-brain", "REQUESTING (${snap.speechLanguageMode.name})", isRequestStage = true)
         VoicePipelineDiagnostics.record(
           VoicePipelineState.GEMINI_REQUEST_STARTED,
           "lang=${snap.speechLanguageMode.name} text=$text",
@@ -1744,6 +1755,11 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
             },
           )
 
+        VoicePipelineDiagnostics.updateModelStatus(
+          "gemini-brain",
+          "OK (actions=${decision.actions.size}, reply=${decision.spokenReply.length}ch)",
+          isRequestStage = false,
+        )
         VoicePipelineDiagnostics.record(
           VoicePipelineState.GEMINI_RESPONSE_RECEIVED,
           "actions=${decision.actions.size} replyLen=${decision.spokenReply.length}",
@@ -2032,6 +2048,10 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
         followUpSpeechParts.add(outcome.spokenFeedback)
       }
       if (outcome.succeeded) {
+        VoicePipelineDiagnostics.updateCommandResult(
+          "${action.type.name}(${action.target}) -> ${outcome.summary}",
+          succeeded = true,
+        )
         VoicePipelineDiagnostics.record(
           VoicePipelineState.APP_COMMAND_EXECUTED,
           "OK ${action.type.name}: ${outcome.summary}",
@@ -2048,6 +2068,10 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
           )
         }
       } else {
+        VoicePipelineDiagnostics.updateCommandResult(
+          "${action.type.name}(${action.target}) -> ${outcome.summary}",
+          succeeded = false,
+        )
         VoicePipelineDiagnostics.record(
           VoicePipelineState.VOICE_PIPELINE_ERROR,
           "Action FAILED ${action.type.name}: ${outcome.summary}",
@@ -2102,6 +2126,7 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
   private fun handleAiError(command: String, message: String) {
     JarvisForegroundService.setProcessingState(false)
+    VoicePipelineDiagnostics.updateModelStatus("gemini-brain", "ERROR: $message", isRequestStage = false)
     VoicePipelineDiagnostics.record(
       VoicePipelineState.VOICE_PIPELINE_ERROR,
       "AI error for '$command': $message",
@@ -2777,12 +2802,13 @@ class ShowroomViewModel(application: Application) : AndroidViewModel(application
 
       PlannedActionType.NATIVE_START_BACKGROUND_SERVICE -> {
         val prof = _uiState.value.profileSettings
+        val resolvedMode = JarvisForegroundService.resolveBackgroundListeningMode(prof.listeningMode)
         val started =
           JarvisForegroundService.start(
             context = getApplication(),
             languageMode = _uiState.value.speechLanguageMode,
-            continuousCommandMode = prof.continuousCommandMode,
-            operatingMode = prof.listeningMode,
+            continuousCommandMode = resolvedMode == ListeningOperatingMode.CONTINUOUS_COMMAND,
+            operatingMode = resolvedMode,
           )
         if (started) {
           _uiState.update {

@@ -18,7 +18,13 @@ fun configureAppCheck(context: Context, intent: Intent?) {
       FirebaseApp.initializeApp(context)
     }
     installBuildVariantAppCheckProvider(context, intent)
+    com.example.service.VoicePipelineDiagnostics.updateEnvironmentStatus(
+      appCheckStatus = "INITIALIZED (BuildConfig.DEBUG=${com.example.BuildConfig.DEBUG})"
+    )
   } catch (e: Exception) {
     Log.e(TAG, "Failed to initialize Firebase App Check", e)
+    com.example.service.VoicePipelineDiagnostics.updateEnvironmentStatus(
+      appCheckStatus = "INIT_ERROR: ${e.javaClass.simpleName}"
+    )
   }
 }

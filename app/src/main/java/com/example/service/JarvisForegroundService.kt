@@ -269,16 +269,21 @@ class JarvisForegroundService : Service() {
     _activeLanguageModeFlow.value = activeLanguageMode
     val modeName = intent?.getStringExtra(EXTRA_OPERATING_MODE)
     val explicitMode = ListeningOperatingMode.entries.firstOrNull { it.name == modeName }
-    if (explicitMode != null) {
-      _operatingMode.value = explicitMode
-      _continuousCommandMode.value = (explicitMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
-    } else if (intent?.hasExtra(EXTRA_CONTINUOUS_MODE) == true) {
-      val cont = intent.getBooleanExtra(EXTRA_CONTINUOUS_MODE, false)
-      _continuousCommandMode.value = cont
-      _operatingMode.value =
-        if (cont) ListeningOperatingMode.CONTINUOUS_COMMAND
-        else ListeningOperatingMode.WAKE_WORD
-    }
+    val nextMode =
+      when {
+        explicitMode != null -> resolveBackgroundListeningMode(explicitMode)
+        intent?.hasExtra(EXTRA_CONTINUOUS_MODE) == true ->
+          if (intent.getBooleanExtra(EXTRA_CONTINUOUS_MODE, true)) ListeningOperatingMode.CONTINUOUS_COMMAND
+          else ListeningOperatingMode.WAKE_WORD
+        else -> resolveBackgroundListeningMode(JarvisBootReceiver.getPersistedOperatingMode(this))
+      }
+    _operatingMode.value = nextMode
+    _continuousCommandMode.value = (nextMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
+    JarvisBootReceiver.setPersistedOperatingMode(this, nextMode)
+    VoicePipelineDiagnostics.updateEnvironmentStatus(
+      listeningModeLabel = nextMode.name,
+      wakeWordRequired = nextMode.requiresWakeWord,
+    )
 
     // Honest permission check BEFORE declaring microphone foreground service active!
     val hasMicPerm =
@@ -540,8 +545,14 @@ class JarvisForegroundService : Service() {
       return
     }
     if (_operatingMode.value == ListeningOperatingMode.MANUAL_MIC) {
-      // One-tap permanent microphone keeps listening in WAKE_WORD mode unless explicitly stopped.
-      _operatingMode.value = ListeningOperatingMode.WAKE_WORD
+      // One-tap permanent microphone listens directly in CONTINUOUS_COMMAND mode (no wake word required).
+      _operatingMode.value = ListeningOperatingMode.CONTINUOUS_COMMAND
+      _continuousCommandMode.value = true
+      JarvisBootReceiver.setPersistedOperatingMode(this, ListeningOperatingMode.CONTINUOUS_COMMAND)
+      VoicePipelineDiagnostics.updateEnvironmentStatus(
+        listeningModeLabel = ListeningOperatingMode.CONTINUOUS_COMMAND.name,
+        wakeWordRequired = false,
+      )
     }
     cancelPendingTransitions()
     // Keep the single healthy continuous capture session alive; never tear down and recreate it.
@@ -686,7 +697,7 @@ class JarvisForegroundService : Service() {
     }
 
     val verifyWakeWord =
-      _operatingMode.value.requiresWakeWord &&
+      _operatingMode.value == ListeningOperatingMode.WAKE_WORD &&
         !_continuousCommandMode.value &&
         now > awaitingFollowUpCommandUntilMs
 
@@ -723,6 +734,7 @@ class JarvisForegroundService : Service() {
               when (decision) {
                 is TranscriptRouteDecision.EmitCommand -> {
                   awaitingFollowUpCommandUntilMs = 0L
+                  VoicePipelineDiagnostics.clearErrorForNextTurn()
                   if (decision.wakeVerifiedCountDelta > 0) {
                     _wakeEventsCount.value = _wakeEventsCount.value + decision.wakeVerifiedCountDelta
                     _lastWakeNote.value = decision.note
@@ -737,16 +749,18 @@ class JarvisForegroundService : Service() {
                   _wakeEventsCount.value = _wakeEventsCount.value + 1
                   awaitingFollowUpCommandUntilMs = System.currentTimeMillis() + FOLLOW_UP_WINDOW_MS
                   _lastWakeNote.value = decision.note
+                  VoicePipelineDiagnostics.clearErrorForNextTurn()
                   VoicePipelineDiagnostics.record(
                     VoicePipelineState.TRANSCRIPT_RECEIVED,
-                    "pcm_wake_only: ${decision.triggeredName}",
+                    "pcm_wake_only: ${decision.triggeredName} (10s follow-up open)",
                   )
                 }
                 is TranscriptRouteDecision.Rejected -> {
-                  _lastWakeNote.value = decision.note
+                  val modeHint = "[mode=${_operatingMode.value.name}] ${decision.note}"
+                  _lastWakeNote.value = modeHint
                   VoicePipelineDiagnostics.record(
                     VoicePipelineState.VOICE_PIPELINE_ERROR,
-                    decision.note,
+                    modeHint,
                   )
                   nextAllowedTranscribeAtMs = System.currentTimeMillis() + NO_WAKE_COOLDOWN_MS
                 }
@@ -755,7 +769,7 @@ class JarvisForegroundService : Service() {
             is AudioTranscriptionResult.EmptySpeech -> {
               VoicePipelineDiagnostics.record(
                 VoicePipelineState.VOICE_PIPELINE_ERROR,
-                "Empty/unintelligible speech (${utterance.totalDurationMs}ms, preRoll=${utterance.preRollSampleCount} samples).",
+                "Empty/unintelligible speech (${utterance.totalDurationMs}ms, rms=${"%.0f".format(utterance.rms)}, peak=${utterance.peakAmplitude}, model=${result.modelId}).",
               )
               nextAllowedTranscribeAtMs = System.currentTimeMillis() + NO_MATCH_COOLDOWN_MS
             }
@@ -1216,10 +1230,10 @@ class JarvisForegroundService : Service() {
     private val _userStopEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val userStopEvents: SharedFlow<Unit> = _userStopEvents.asSharedFlow()
 
-    private val _continuousCommandMode = MutableStateFlow(false)
+    private val _continuousCommandMode = MutableStateFlow(true)
     val continuousCommandMode: StateFlow<Boolean> = _continuousCommandMode.asStateFlow()
 
-    private val _operatingMode = MutableStateFlow(ListeningOperatingMode.WAKE_WORD)
+    private val _operatingMode = MutableStateFlow(ListeningOperatingMode.CONTINUOUS_COMMAND)
     val operatingMode: StateFlow<ListeningOperatingMode> = _operatingMode.asStateFlow()
 
     private val _wakeWordConfidenceThreshold =
@@ -1452,9 +1466,27 @@ class JarvisForegroundService : Service() {
       _activeLanguageModeFlow.value = mode
     }
 
+    /**
+     * Resolves the effective background listening mode:
+     * - MANUAL_MIC maps to CONTINUOUS_COMMAND (direct commands without wake word).
+     * - CONTINUOUS_COMMAND stays CONTINUOUS_COMMAND.
+     * - WAKE_WORD stays WAKE_WORD ONLY when explicitly requested by the user.
+     */
+    fun resolveBackgroundListeningMode(requested: ListeningOperatingMode): ListeningOperatingMode =
+      when (requested) {
+        ListeningOperatingMode.WAKE_WORD -> ListeningOperatingMode.WAKE_WORD
+        ListeningOperatingMode.CONTINUOUS_COMMAND,
+        ListeningOperatingMode.MANUAL_MIC,
+        ListeningOperatingMode.ALWAYS_LISTENING -> ListeningOperatingMode.CONTINUOUS_COMMAND
+      }
+
     fun setOperatingMode(mode: ListeningOperatingMode) {
       _operatingMode.value = mode
       _continuousCommandMode.value = (mode == ListeningOperatingMode.CONTINUOUS_COMMAND)
+      VoicePipelineDiagnostics.updateEnvironmentStatus(
+        listeningModeLabel = mode.name,
+        wakeWordRequired = mode.requiresWakeWord,
+      )
     }
 
     fun setWakeWordThreshold(threshold: Float) {
@@ -1474,12 +1506,16 @@ class JarvisForegroundService : Service() {
       _operatingMode.value =
         if (enabled) ListeningOperatingMode.CONTINUOUS_COMMAND
         else ListeningOperatingMode.WAKE_WORD
+      VoicePipelineDiagnostics.updateEnvironmentStatus(
+        listeningModeLabel = _operatingMode.value.name,
+        wakeWordRequired = _operatingMode.value.requiresWakeWord,
+      )
     }
 
     fun start(
       context: Context,
       languageMode: SpeechLanguageMode = SpeechLanguageMode.BENGALI,
-      continuousCommandMode: Boolean = false,
+      continuousCommandMode: Boolean = true,
       operatingMode: ListeningOperatingMode =
         if (continuousCommandMode) ListeningOperatingMode.CONTINUOUS_COMMAND
         else ListeningOperatingMode.WAKE_WORD,
@@ -1495,13 +1531,19 @@ class JarvisForegroundService : Service() {
         publishMicUiState()
         return false
       }
-      _operatingMode.value = operatingMode
-      _continuousCommandMode.value = (operatingMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
+      val resolvedMode = resolveBackgroundListeningMode(operatingMode)
+      _operatingMode.value = resolvedMode
+      _continuousCommandMode.value = (resolvedMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
       _activeLanguageModeFlow.value = languageMode
       _userMicPreferenceOn.value = true
       _lastError.value = null
       _lastServiceReason.value = null
       JarvisBootReceiver.setBackgroundServicePersisted(context, true)
+      JarvisBootReceiver.setPersistedOperatingMode(context, resolvedMode)
+      VoicePipelineDiagnostics.updateEnvironmentStatus(
+        listeningModeLabel = resolvedMode.name,
+        wakeWordRequired = resolvedMode.requiresWakeWord,
+      )
       latestStartSeq.set(commandSequence.incrementAndGet())
 
       // Avoid flashing STARTING or sending duplicate startForegroundService when already running cleanly.
@@ -1516,8 +1558,8 @@ class JarvisForegroundService : Service() {
         val intent =
           Intent(context, JarvisForegroundService::class.java).apply {
             putExtra(EXTRA_LANGUAGE_MODE, languageMode.name)
-            putExtra(EXTRA_CONTINUOUS_MODE, operatingMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
-            putExtra(EXTRA_OPERATING_MODE, operatingMode.name)
+            putExtra(EXTRA_CONTINUOUS_MODE, resolvedMode == ListeningOperatingMode.CONTINUOUS_COMMAND)
+            putExtra(EXTRA_OPERATING_MODE, resolvedMode.name)
           }
         ContextCompat.startForegroundService(context, intent)
         true

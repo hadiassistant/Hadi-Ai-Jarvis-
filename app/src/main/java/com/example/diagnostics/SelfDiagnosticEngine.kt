@@ -114,12 +114,13 @@ object SelfDiagnosticEngine {
     var bgAttempted = false
     if (!bgActive && state.profileSettings.backgroundServiceEnabled && state.micPermissionGranted && attemptSafeRecovery) {
       bgAttempted = true
+      val resolvedMode = JarvisForegroundService.resolveBackgroundListeningMode(state.profileSettings.listeningMode)
       val started =
         JarvisForegroundService.start(
           context = context,
           languageMode = state.speechLanguageMode,
-          continuousCommandMode = state.profileSettings.continuousCommandMode,
-          operatingMode = state.profileSettings.listeningMode,
+          continuousCommandMode = resolvedMode == com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+          operatingMode = resolvedMode,
         )
       bgActive = started && JarvisForegroundService.isRunning.value
       bgRecovered = bgActive

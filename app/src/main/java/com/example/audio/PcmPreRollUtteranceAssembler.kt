@@ -16,6 +16,8 @@ data class CapturedPcmUtterance(
   val voicedDurationMs: Long,
   val totalDurationMs: Long,
   val sampleRateHz: Int = LocalAudioWakeEngine.SAMPLE_RATE_HZ,
+  val rms: Double = 0.0,
+  val peakAmplitude: Int = 0,
 ) {
   override fun equals(other: Any?): Boolean {
     if (this === other) return true
@@ -25,7 +27,9 @@ data class CapturedPcmUtterance(
       preRollSampleCount == other.preRollSampleCount &&
       voicedDurationMs == other.voicedDurationMs &&
       totalDurationMs == other.totalDurationMs &&
-      sampleRateHz == other.sampleRateHz
+      sampleRateHz == other.sampleRateHz &&
+      rms == other.rms &&
+      peakAmplitude == other.peakAmplitude
   }
 
   override fun hashCode(): Int {
@@ -35,6 +39,8 @@ data class CapturedPcmUtterance(
     result = 31 * result + voicedDurationMs.hashCode()
     result = 31 * result + totalDurationMs.hashCode()
     result = 31 * result + sampleRateHz
+    result = 31 * result + rms.hashCode()
+    result = 31 * result + peakAmplitude
     return result
   }
 }
@@ -209,20 +215,27 @@ class PcmPreRollUtteranceAssembler(
     val voicedMs = totalVoicedMs
     val totalMs = (sampleCount * 1000L) / sampleRateHz
 
+    val (rms, peak) = computeEnergy(utteranceSamples, sampleCount)
     val emitted =
-      if (sampleCount <= 0 || voicedMs < minVoicedMs) {
+      if (sampleCount <= 0 || voicedMs < minVoicedMs || peak <= MIN_NON_SILENT_PEAK || rms <= MIN_NON_SILENT_RMS) {
         null
       } else {
         val pcmBytes = shortsToLittleEndianBytes(utteranceSamples, sampleCount)
         val wav = GeminiAiVoiceProvider.wrapPcm16MonoAsWav(pcmBytes, sampleRateHz = sampleRateHz)
-        CapturedPcmUtterance(
-          wavBytes = wav,
-          pcmSampleCount = sampleCount,
-          preRollSampleCount = preRollCount,
-          voicedDurationMs = voicedMs,
-          totalDurationMs = totalMs,
-          sampleRateHz = sampleRateHz,
-        )
+        if (!isValidPcmWav(wav, expectedSampleRateHz = sampleRateHz)) {
+          null
+        } else {
+          CapturedPcmUtterance(
+            wavBytes = wav,
+            pcmSampleCount = sampleCount,
+            preRollSampleCount = preRollCount,
+            voicedDurationMs = voicedMs,
+            totalDurationMs = totalMs,
+            sampleRateHz = sampleRateHz,
+            rms = rms,
+            peakAmplitude = peak,
+          )
+        }
       }
 
     // Reset immediately back to local pre-roll ring buffer while AudioRecord keeps running!
@@ -232,10 +245,43 @@ class PcmPreRollUtteranceAssembler(
 
   companion object {
     const val DEFAULT_PRE_ROLL_MS = 1000L
-    const val DEFAULT_TRIGGER_HOLD_MS = 320L
+    const val DEFAULT_TRIGGER_HOLD_MS = 192L
     const val DEFAULT_END_SILENCE_MS = 1200L
     const val DEFAULT_MAX_UTTERANCE_MS = 12_000L
-    const val DEFAULT_MIN_VOICED_MS = 320L
+    const val DEFAULT_MIN_VOICED_MS = 192L
+    const val MIN_NON_SILENT_PEAK = 80
+    const val MIN_NON_SILENT_RMS = 15.0
+
+    fun computeEnergy(samples: ShortArray, count: Int): Pair<Double, Int> {
+      val safeCount = count.coerceIn(0, samples.size)
+      if (safeCount == 0) return 0.0 to 0
+      var sumSq = 0.0
+      var peak = 0
+      for (i in 0 until safeCount) {
+        val v = samples[i].toInt()
+        val av = kotlin.math.abs(v)
+        if (av > peak) peak = av
+        sumSq += v.toDouble() * v.toDouble()
+      }
+      return kotlin.math.sqrt(sumSq / safeCount) to peak
+    }
+
+    fun isValidPcmWav(wavBytes: ByteArray, expectedSampleRateHz: Int? = null): Boolean {
+      if (wavBytes.size < 44 + 640) return false
+      if (!GeminiAiVoiceProvider.isRiffWave(wavBytes)) return false
+      val header = ByteBuffer.wrap(wavBytes, 0, 44).order(ByteOrder.LITTLE_ENDIAN)
+      val riffChunkSize = header.getInt(4)
+      val audioFormat = header.getShort(20).toInt()
+      val channels = header.getShort(22).toInt()
+      val sampleRate = header.getInt(24)
+      val bitsPerSample = header.getShort(34).toInt()
+      val dataSize = header.getInt(40)
+      if (audioFormat != 1 || channels != 1 || bitsPerSample != 16) return false
+      if (dataSize <= 0 || dataSize % 2 != 0 || 44 + dataSize != wavBytes.size) return false
+      if (riffChunkSize != 36 + dataSize) return false
+      if (expectedSampleRateHz != null && sampleRate != expectedSampleRateHz) return false
+      return true
+    }
 
     fun shortsToLittleEndianBytes(samples: ShortArray, count: Int): ByteArray {
       val safeCount = count.coerceIn(0, samples.size)

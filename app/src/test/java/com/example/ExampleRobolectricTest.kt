@@ -1072,4 +1072,191 @@ class ExampleRobolectricTest {
     assertTrue(com.example.service.VoicePipelineState.SPEECH_RECOGNITION_ACTIVE in stages)
     com.example.service.VoicePipelineDiagnostics.resetForTesting()
   }
+
+  @Test
+  fun mockedGeminiAudioTranscriberFailurePathsUpdateDiagnosticsHonestly() =
+    kotlinx.coroutines.runBlocking {
+      com.example.service.VoicePipelineDiagnostics.resetForTesting()
+      val validSamples =
+        ShortArray(1024) { i ->
+          (kotlin.math.sin(2.0 * kotlin.math.PI * 350.0 * i / 16_000.0) * 650.0).toInt().toShort()
+        }
+      val validWav =
+        com.example.voice.GeminiAiVoiceProvider.wrapPcm16MonoAsWav(
+          com.example.audio.PcmPreRollUtteranceAssembler.shortsToLittleEndianBytes(validSamples, validSamples.size),
+          sampleRateHz = 16_000,
+        )
+
+      val cases =
+        listOf(
+          RuntimeException("HTTP 403 App Check token rejected") to "APP_CHECK_OR_AUTH",
+          RuntimeException("HTTP 429 RESOURCE_EXHAUSTED quota") to "QUOTA_EXCEEDED",
+          java.net.SocketTimeoutException("timed out") to "TIMEOUT",
+          java.net.UnknownHostException("unable to resolve host") to "OFFLINE",
+        )
+      for ((err, expectedCode) in cases) {
+        val mockedTranscriber =
+          com.example.audio.GeminiAudioTranscriber(
+            transcriberOverride = { _, _ -> throw err }
+          )
+        val res = mockedTranscriber.transcribe(validWav, com.example.model.SpeechLanguageMode.BENGALI)
+        assertTrue(res is com.example.audio.AudioTranscriptionResult.Failed)
+        assertEquals(expectedCode, (res as com.example.audio.AudioTranscriptionResult.Failed).reasonCode)
+        assertTrue(
+          "Expected $expectedCode in lastModelStatus, got: ${com.example.service.VoicePipelineDiagnostics.snapshot.value.lastModelStatus}",
+          expectedCode in com.example.service.VoicePipelineDiagnostics.snapshot.value.lastModelStatus,
+        )
+      }
+      com.example.service.VoicePipelineDiagnostics.resetForTesting()
+    }
+
+  @Test
+  fun mockedAoedePlaybackFailureAndSuccessTransitionsResetEchoGuard() =
+    kotlinx.coroutines.runBlocking {
+      val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+      val dummyPcm = ByteArray(1024) { (it % 127).toByte() }
+      val request =
+        com.example.voice.SynthesisRequest(
+          text = "YouTube খোলা হয়েছে।",
+          ssml = "YouTube খোলা হয়েছে।",
+          profile = com.example.model.VoiceSystemState().femaleProfile.copy(voiceId = "Aoede", languageTag = "bn-BD"),
+          emotion = com.example.model.EmotionalSpeechStyle.CALM,
+          speedMultiplier = 1f,
+          volume = 1f,
+          languageTag = "bn-BD",
+        )
+
+      // 1. Mocked success -> COMPLETED and Echo Guard resets to false
+      com.example.service.VoicePipelineDiagnostics.resetForTesting()
+      val speakingEventsOk = mutableListOf<Boolean>()
+      val okProvider =
+        com.example.voice.GeminiAiVoiceProvider(
+          context = context,
+          onSpeakingChanged = { speakingEventsOk.add(it) },
+          synthesizerOverride = { _, _, _ -> com.example.voice.SynthesizedAudioClip(dummyPcm, "audio/L16;rate=24000") },
+          chunkPlayerOverride = { _, _, _ -> true },
+        )
+      val okOutcome = okProvider.speechSynthesis.synthesizeAndPlay(request)
+      assertTrue(okOutcome is com.example.voice.SynthesisOutcome.Started)
+      assertEquals(listOf(true, false), speakingEventsOk)
+      assertTrue(com.example.service.VoicePipelineDiagnostics.snapshot.value.aoedePlaybackStatus.startsWith("COMPLETED"))
+
+      // 2. Mocked MediaPlayer failure -> PLAYBACK_ERROR and Echo Guard still resets to false
+      com.example.service.VoicePipelineDiagnostics.resetForTesting()
+      val speakingEventsErr = mutableListOf<Boolean>()
+      val errProvider =
+        com.example.voice.GeminiAiVoiceProvider(
+          context = context,
+          onSpeakingChanged = { speakingEventsErr.add(it) },
+          synthesizerOverride = { _, _, _ -> com.example.voice.SynthesizedAudioClip(dummyPcm, "audio/L16;rate=24000") },
+          chunkPlayerOverride = { _, _, _ -> false },
+        )
+      val errOutcome = errProvider.speechSynthesis.synthesizeAndPlay(request)
+      assertTrue(errOutcome is com.example.voice.SynthesisOutcome.Failed)
+      assertEquals("PLAYBACK_ERROR", (errOutcome as com.example.voice.SynthesisOutcome.Failed).reasonCode)
+      assertEquals(listOf(true, false), speakingEventsErr)
+      assertTrue(com.example.service.VoicePipelineDiagnostics.snapshot.value.aoedePlaybackStatus.startsWith("PLAYBACK_ERROR"))
+
+      // 3. Mocked synthesis failure -> ERROR and mic never locked in speaking state
+      com.example.service.VoicePipelineDiagnostics.resetForTesting()
+      val speakingEventsSynthErr = mutableListOf<Boolean>()
+      val synthFailProvider =
+        com.example.voice.GeminiAiVoiceProvider(
+          context = context,
+          onSpeakingChanged = { speakingEventsSynthErr.add(it) },
+          synthesizerOverride = { _, _, _ -> throw RuntimeException("HTTP 403 App Check") },
+          chunkPlayerOverride = { _, _, _ -> true },
+        )
+      val synthFailOutcome = synthFailProvider.speechSynthesis.synthesizeAndPlay(request)
+      assertTrue(synthFailOutcome is com.example.voice.SynthesisOutcome.Failed)
+      assertEquals("APP_CHECK_OR_AUTH", (synthFailOutcome as com.example.voice.SynthesisOutcome.Failed).reasonCode)
+      assertTrue("Speaking must never remain stuck true", speakingEventsSynthErr.lastOrNull() != true)
+      assertTrue(com.example.service.VoicePipelineDiagnostics.snapshot.value.aoedePlaybackStatus.contains("APP_CHECK_OR_AUTH"))
+      com.example.service.VoicePipelineDiagnostics.resetForTesting()
+    }
+
+  @Test
+  fun directCommandModePersistsAcrossRestartAndBootRestoreAndReachesExecutor() {
+    val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+
+    // 1. Fresh install defaults to CONTINUOUS_COMMAND with Wake Word Required = NO
+    context.getSharedPreferences(com.example.service.JarvisBootReceiver.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+      .edit()
+      .clear()
+      .commit()
+    assertEquals(
+      com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+      com.example.service.JarvisBootReceiver.getPersistedOperatingMode(context),
+    )
+
+    // 2. Persisting MANUAL_MIC stores CONTINUOUS_COMMAND (never WAKE_WORD)
+    com.example.service.JarvisBootReceiver.setPersistedOperatingMode(
+      context,
+      com.example.service.ListeningOperatingMode.MANUAL_MIC,
+    )
+    assertEquals(
+      com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+      com.example.service.JarvisBootReceiver.getPersistedOperatingMode(context),
+    )
+
+    // 3. Service start with null/empty mode intent preserves CONTINUOUS_COMMAND & updates diagnostics
+    val svc =
+      org.robolectric.Robolectric.buildService(com.example.service.JarvisForegroundService::class.java)
+        .create()
+        .get()
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+    svc.onStartCommand(android.content.Intent(context, com.example.service.JarvisForegroundService::class.java), 0, 1)
+    assertEquals(
+      com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+      com.example.service.JarvisForegroundService.operatingMode.value,
+    )
+    assertTrue(com.example.service.JarvisForegroundService.continuousCommandMode.value)
+    assertEquals("CONTINUOUS_COMMAND", com.example.service.VoicePipelineDiagnostics.snapshot.value.listeningModeLabel)
+    assertFalse(com.example.service.VoicePipelineDiagnostics.snapshot.value.wakeWordRequired)
+
+    // Duplicate/OS null-intent restart must NOT revert CONTINUOUS_COMMAND back to WAKE_WORD
+    svc.onStartCommand(null, 0, 2)
+    assertEquals(
+      com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+      com.example.service.JarvisForegroundService.operatingMode.value,
+    )
+    assertFalse(com.example.service.VoicePipelineDiagnostics.snapshot.value.wakeWordRequired)
+
+    // 4. Explicit WAKE_WORD preference IS persisted and restored when explicitly chosen
+    com.example.service.JarvisBootReceiver.setPersistedOperatingMode(
+      context,
+      com.example.service.ListeningOperatingMode.WAKE_WORD,
+    )
+    assertEquals(
+      com.example.service.ListeningOperatingMode.WAKE_WORD,
+      com.example.service.JarvisBootReceiver.getPersistedOperatingMode(context),
+    )
+    com.example.service.JarvisForegroundService.setOperatingMode(com.example.service.ListeningOperatingMode.WAKE_WORD)
+    assertTrue(com.example.service.VoicePipelineDiagnostics.snapshot.value.wakeWordRequired)
+
+    // Restore clean CONTINUOUS_COMMAND default
+    com.example.service.JarvisBootReceiver.setPersistedOperatingMode(
+      context,
+      com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
+    )
+    com.example.service.JarvisForegroundService.setOperatingMode(com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND)
+    com.example.service.JarvisForegroundService.stop(context)
+
+    // 5. Direct Bengali/English app-launch commands reach the real NativeAndroidController executor
+    val controller = com.example.nativecontrol.NativeAndroidController(context)
+    val ytDecision =
+      com.example.ai.OfflineCommandProcessor.tryHandle(
+        text = "YouTube খোলো",
+        telemetry = com.example.telemetry.LiveDeviceTelemetry(),
+      )
+    assertTrue(ytDecision.handledLocally)
+    val launchAttempt = controller.launchApp(ytDecision.actions.first().target)
+    // In Robolectric no real YouTube APK is installed, so executor must report honest Not Found (never fake success)
+    assertFalse(launchAttempt.succeeded)
+    assertTrue("Expected honest package/install failure message", launchAttempt.message.contains("not installed", ignoreCase = true))
+
+    com.example.service.VoicePipelineDiagnostics.resetForTesting()
+  }
 }

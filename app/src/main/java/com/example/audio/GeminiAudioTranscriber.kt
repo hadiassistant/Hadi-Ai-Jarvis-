@@ -70,7 +70,7 @@ class GeminiAudioTranscriber(
       modelName = STT_PRIMARY_MODEL_ID,
       generationConfig =
         generationConfig {
-          maxOutputTokens = 512
+          maxOutputTokens = 2048
           thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
         },
     )
@@ -81,7 +81,7 @@ class GeminiAudioTranscriber(
       modelName = STT_FALLBACK_MODEL_ID,
       generationConfig =
         generationConfig {
-          maxOutputTokens = 512
+          maxOutputTokens = 2048
           thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
         },
     )
@@ -93,6 +93,7 @@ class GeminiAudioTranscriber(
     preRollMs: Long = PcmPreRollUtteranceAssembler.DEFAULT_PRE_ROLL_MS,
   ): AudioTranscriptionResult {
     if (wavBytes.size < MIN_WAV_BYTES) {
+      VoicePipelineDiagnostics.updateModelStatus(STT_PRIMARY_MODEL_ID, "REJECTED: AUDIO_TOO_SHORT (${wavBytes.size}B)")
       return AudioTranscriptionResult.Failed(
         reasonCode = "AUDIO_TOO_SHORT",
         errorMessage = "Audio clip too short to transcribe (${wavBytes.size} bytes).",
@@ -100,6 +101,16 @@ class GeminiAudioTranscriber(
         isNetworkError = false,
       )
     }
+    if (!PcmPreRollUtteranceAssembler.isValidPcmWav(wavBytes)) {
+      VoicePipelineDiagnostics.updateModelStatus(STT_PRIMARY_MODEL_ID, "REJECTED: INVALID_WAV_HEADER")
+      return AudioTranscriptionResult.Failed(
+        reasonCode = "INVALID_WAV",
+        errorMessage = "Captured audio did not contain a valid PCM-16 RIFF/WAVE header (${wavBytes.size} bytes).",
+        isTransient = true,
+        isNetworkError = false,
+      )
+    }
+    VoicePipelineDiagnostics.updateModelStatus(STT_PRIMARY_MODEL_ID, "REQUESTING (${wavBytes.size}B, ${languageMode.name})")
     VoicePipelineDiagnostics.record(
       VoicePipelineState.SPEECH_RECOGNITION_ACTIVE,
       "pcm_wav=${wavBytes.size}B lang=${languageMode.name} preRoll=${preRollMs}ms model=$STT_PRIMARY_MODEL_ID",
@@ -108,11 +119,13 @@ class GeminiAudioTranscriber(
     val override = transcriberOverride
     if (override != null) {
       return try {
-        override(wavBytes, languageMode)
+        val result = override(wavBytes, languageMode)
+        recordResultStatus(result)
+        result
       } catch (e: CancellationException) {
         throw e
       } catch (e: Throwable) {
-        classifyError(e)
+        classifyError(e).also(::recordResultStatus)
       }
     }
 
@@ -129,7 +142,7 @@ class GeminiAudioTranscriber(
         withTimeout(STT_PRIMARY_TIMEOUT_MS) {
           primaryModel.generateContent(payload).text.orEmpty()
         }
-      toResult(raw, STT_PRIMARY_MODEL_ID, System.currentTimeMillis() - startMs)
+      toResult(raw, STT_PRIMARY_MODEL_ID, System.currentTimeMillis() - startMs).also(::recordResultStatus)
     } catch (e: CancellationException) {
       if (e !is TimeoutCancellationException) throw e
       currentCoroutineContext().ensureActive()
@@ -140,8 +153,22 @@ class GeminiAudioTranscriber(
         tryFallback(payload, startMs, e)
       } else {
         Log.w(TAG, "Primary STT failed without failover: ${e.message}", e)
-        classifyError(e)
+        classifyError(e).also(::recordResultStatus)
       }
+    }
+  }
+
+  private fun recordResultStatus(result: AudioTranscriptionResult) {
+    when (result) {
+      is AudioTranscriptionResult.Success ->
+        VoicePipelineDiagnostics.updateModelStatus(result.modelId, "OK (${result.latencyMs}ms)")
+      is AudioTranscriptionResult.EmptySpeech ->
+        VoicePipelineDiagnostics.updateModelStatus(result.modelId, "EMPTY_SPEECH (${result.latencyMs}ms)")
+      is AudioTranscriptionResult.Failed ->
+        VoicePipelineDiagnostics.updateModelStatus(
+          STT_PRIMARY_MODEL_ID,
+          "FAILED [${result.reasonCode}]: ${result.errorMessage}",
+        )
     }
   }
 
@@ -152,17 +179,21 @@ class GeminiAudioTranscriber(
   ): AudioTranscriptionResult =
     try {
       Log.w(TAG, "Primary STT ($STT_PRIMARY_MODEL_ID) transient failure; failing over to $STT_FALLBACK_MODEL_ID: ${primaryError.message}")
+      VoicePipelineDiagnostics.updateModelStatus(
+        STT_FALLBACK_MODEL_ID,
+        "FAILOVER from $STT_PRIMARY_MODEL_ID (${primaryError.javaClass.simpleName})",
+      )
       val raw =
         withTimeout(STT_FALLBACK_TIMEOUT_MS) {
           fallbackModel.generateContent(payload).text.orEmpty()
         }
-      toResult(raw, STT_FALLBACK_MODEL_ID, System.currentTimeMillis() - startMs)
+      toResult(raw, STT_FALLBACK_MODEL_ID, System.currentTimeMillis() - startMs).also(::recordResultStatus)
     } catch (e: CancellationException) {
       if (e !is TimeoutCancellationException) throw e
-      classifyError(e)
+      classifyError(e).also(::recordResultStatus)
     } catch (e: Throwable) {
       Log.w(TAG, "Fallback STT ($STT_FALLBACK_MODEL_ID) failed: ${e.message}", e)
-      classifyError(e)
+      classifyError(e).also(::recordResultStatus)
     }
 
   private fun toResult(rawText: String, modelId: String, latencyMs: Long): AudioTranscriptionResult {

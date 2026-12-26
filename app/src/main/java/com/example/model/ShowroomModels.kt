@@ -95,9 +95,9 @@ data class CoreProfileSettings(
   val shareTelemetryWithAi: Boolean = false,
   val backgroundServiceEnabled: Boolean = false,
   val alwaysListeningEnabled: Boolean = false,
-  val continuousCommandMode: Boolean = false,
+  val continuousCommandMode: Boolean = true,
   val listeningMode: com.example.service.ListeningOperatingMode =
-    com.example.service.ListeningOperatingMode.WAKE_WORD,
+    com.example.service.ListeningOperatingMode.CONTINUOUS_COMMAND,
   val wakeWordConfidenceThreshold: Float = 0.55f,
   val startOnBootEnabled: Boolean = false,
   val handsFreeLoopEnabled: Boolean = false,

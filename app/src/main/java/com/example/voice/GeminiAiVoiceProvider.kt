@@ -169,6 +169,7 @@ class GeminiAiVoiceProvider(
             )
           val chunks = JarvisSpeechEngine.splitIntoSpeechChunks(request.text, maxLen = TTS_CHUNK_MAX_CHARS)
           if (chunks.isEmpty()) {
+            VoicePipelineDiagnostics.updateAoedeStatus("SKIPPED: EMPTY_TEXT ($lockedVoiceName)")
             VoicePipelineDiagnostics.record(
               VoicePipelineState.VOICE_PIPELINE_ERROR,
               "TTS skipped: empty text for voice $lockedVoiceName.",
@@ -182,6 +183,7 @@ class GeminiAiVoiceProvider(
             )
           }
 
+          VoicePipelineDiagnostics.updateAoedeStatus("SYNTHESIZING ($lockedVoiceName, $effectiveLangTag, ${chunks.size} part(s))")
           VoicePipelineDiagnostics.record(
             VoicePipelineState.TTS_SYNTHESIS_STARTED,
             "voice=$lockedVoiceName lang=$effectiveLangTag chunks=${chunks.size}",
@@ -274,6 +276,7 @@ class GeminiAiVoiceProvider(
             }
 
             if (interrupted || activeGenerationToken.get() != myToken) {
+              VoicePipelineDiagnostics.updateAoedeStatus("INTERRUPTED ($lastChunkPlayed/${chunks.size})")
               VoicePipelineDiagnostics.record(
                 VoicePipelineState.VOICE_PIPELINE_ERROR,
                 "TTS interrupted ($lastChunkPlayed/${chunks.size} chunks played).",
@@ -295,6 +298,7 @@ class GeminiAiVoiceProvider(
                 } else {
                   "Synthesized AI audio playback failed (${lastChunkPlayed}/${chunks.size} parts completed). No Android Default TTS fallback was used."
                 }
+              VoicePipelineDiagnostics.updateAoedeStatus("PLAYBACK_ERROR ($lastChunkPlayed/${chunks.size})")
               VoicePipelineDiagnostics.record(
                 VoicePipelineState.VOICE_PIPELINE_ERROR,
                 "PLAYBACK_ERROR ($lastChunkPlayed/${chunks.size} chunks, voice=$lockedVoiceName)",
@@ -308,6 +312,7 @@ class GeminiAiVoiceProvider(
               )
             }
 
+            VoicePipelineDiagnostics.updateAoedeStatus("COMPLETED ($lockedVoiceName, $lastChunkPlayed/${chunks.size})")
             VoicePipelineDiagnostics.record(
               VoicePipelineState.AUDIO_PLAYBACK_COMPLETED,
               "voice=$lockedVoiceName parts=$lastChunkPlayed/${chunks.size}",
@@ -321,6 +326,7 @@ class GeminiAiVoiceProvider(
             )
           } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
+            VoicePipelineDiagnostics.updateAoedeStatus("CANCELLED ($lastChunkPlayed/${chunks.size})")
             VoicePipelineDiagnostics.record(
               VoicePipelineState.VOICE_PIPELINE_ERROR,
               "TTS coroutine cancelled ($lastChunkPlayed/${chunks.size}).",
@@ -336,6 +342,7 @@ class GeminiAiVoiceProvider(
             val preferBn = !effectiveLangTag.startsWith("en", ignoreCase = true)
             val (code, message, transient) = classifyTtsError(e, preferBn)
             Log.w(TAG, "Gemini AI TTS failed [$code]: ${e.message}", e)
+            VoicePipelineDiagnostics.updateAoedeStatus("ERROR [$code]: ${e.message?.take(60) ?: "unknown"}")
             VoicePipelineDiagnostics.record(
               VoicePipelineState.VOICE_PIPELINE_ERROR,
               "TTS failure [$code]: ${e.message?.take(120) ?: "unknown"}",
@@ -424,6 +431,7 @@ class GeminiAiVoiceProvider(
           }
           mp.setOnErrorListener { _, what, extra ->
             Log.w(TAG, "MediaPlayer error during Gemini TTS chunk (what=$what, extra=$extra)")
+            VoicePipelineDiagnostics.updateAoedeStatus("MEDIAPLAYER_ERROR (what=$what, extra=$extra)")
             finish(ok = false)
             true
           }
@@ -444,6 +452,7 @@ class GeminiAiVoiceProvider(
             activePlayer = mp
             activeTempFile = tmp
             mp.start()
+            VoicePipelineDiagnostics.updateAoedeStatus("PLAYING (MediaPlayer ${bytes.size}B)")
             VoicePipelineDiagnostics.record(
               VoicePipelineState.AUDIO_PLAYBACK_STARTED,
               "MediaPlayer started ext=$extension bytes=${bytes.size}",

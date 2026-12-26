@@ -55,7 +55,10 @@ class LocalAudioWakeEngine(
       minVoicedMs = MIN_VOICED_MS,
     )
 
-  private var noiseFloorRms = 180.0
+  private var noiseFloorRms = 120.0
+  @Volatile private var activeAudioSource: Int = MediaRecorder.AudioSource.VOICE_RECOGNITION
+  @Volatile private var audioSourceLabel: String = "VOICE_RECOGNITION"
+  @Volatile private var micFallbackAttempted: Boolean = false
 
   @Volatile private var lastHealthPublishMs: Long = 0L
   @Volatile var lastCaptureHealth: CaptureHealthSnapshot = CaptureHealthSnapshot()
@@ -132,10 +135,13 @@ class LocalAudioWakeEngine(
     }
 
     val allocatedBufBytes = (minBuf * 2).coerceAtLeast(FRAME_SAMPLES * 4)
+    val preferredSource = activeAudioSource
+    val preferredLabel = if (preferredSource == MediaRecorder.AudioSource.MIC) "MIC" else "VOICE_RECOGNITION"
+    audioSourceLabel = preferredLabel
     val recorder =
       try {
         AudioRecord(
-          MediaRecorder.AudioSource.VOICE_RECOGNITION,
+          preferredSource,
           SAMPLE_RATE_HZ,
           AudioFormat.CHANNEL_IN_MONO,
           AudioFormat.ENCODING_PCM_16BIT,
@@ -146,6 +152,7 @@ class LocalAudioWakeEngine(
         publishHealth(
           CaptureHealthSnapshot(
             isCapturing = false,
+            audioSourceLabel = preferredLabel,
             minBufferBytes = minBuf,
             allocatedBufferBytes = allocatedBufBytes,
             permissionGranted = false,
@@ -161,6 +168,7 @@ class LocalAudioWakeEngine(
         publishHealth(
           CaptureHealthSnapshot(
             isCapturing = false,
+            audioSourceLabel = preferredLabel,
             minBufferBytes = minBuf,
             allocatedBufferBytes = allocatedBufBytes,
             permissionGranted = true,
@@ -169,7 +177,7 @@ class LocalAudioWakeEngine(
         )
         VoicePipelineDiagnostics.record(
           VoicePipelineState.VOICE_PIPELINE_ERROR,
-          "AudioRecord init failed: ${e.localizedMessage ?: e.javaClass.simpleName}",
+          "AudioRecord init failed ($preferredLabel): ${e.localizedMessage ?: e.javaClass.simpleName}",
         )
         onHardwareStateChanged(false)
         onHardwareError(e.localizedMessage ?: "AudioRecord তৈরি করা যায়নি।")
@@ -182,13 +190,17 @@ class LocalAudioWakeEngine(
       publishHealth(
         CaptureHealthSnapshot(
           isCapturing = false,
+          audioSourceLabel = preferredLabel,
           minBufferBytes = minBuf,
           allocatedBufferBytes = allocatedBufBytes,
           permissionGranted = true,
           lastError = "STATE_UNINITIALIZED",
         )
       )
-      VoicePipelineDiagnostics.record(VoicePipelineState.VOICE_PIPELINE_ERROR, "AudioRecord STATE_UNINITIALIZED")
+      VoicePipelineDiagnostics.record(
+        VoicePipelineState.VOICE_PIPELINE_ERROR,
+        "AudioRecord STATE_UNINITIALIZED ($preferredLabel)",
+      )
       onHardwareStateChanged(false)
       onHardwareError("ডিভাইস মাইক্রোফোন অন্য অ্যাপ ব্যবহার করছে বা প্রস্তুত নয়।")
       return false
@@ -203,9 +215,12 @@ class LocalAudioWakeEngine(
       scope.launch(Dispatchers.IO) {
         val pcmBuffer = ShortArray(FRAME_SAMPLES)
         var framesRead = 0L
+        var totalSamplesRead = 0L
         var zeroReads = 0L
         var readErrors = 0L
         var consecutiveSilentFrames = 0L
+        var consecutiveDigitalZeroFrames = 0L
+        var silenceStartMs = System.currentTimeMillis()
         var consecutiveReadErrors = 0
         try {
           if (activeSessionId != mySession) return@launch
@@ -217,6 +232,7 @@ class LocalAudioWakeEngine(
           publishHealth(
             CaptureHealthSnapshot(
               isCapturing = true,
+              audioSourceLabel = preferredLabel,
               sampleRateHz = SAMPLE_RATE_HZ,
               channelLabel = "MONO",
               formatLabel = "PCM_16BIT",
@@ -227,7 +243,7 @@ class LocalAudioWakeEngine(
           )
           VoicePipelineDiagnostics.record(
             VoicePipelineState.MIC_CAPTURE_ACTIVE,
-            "${SAMPLE_RATE_HZ}Hz MONO PCM_16BIT buf=${allocatedBufBytes}B",
+            "${SAMPLE_RATE_HZ}Hz MONO PCM_16BIT src=$preferredLabel buf=${allocatedBufBytes}B",
           )
           onHardwareStateChanged(true)
 
@@ -239,12 +255,14 @@ class LocalAudioWakeEngine(
               publishHealthThrottled(
                 CaptureHealthSnapshot(
                   isCapturing = false,
+                  audioSourceLabel = preferredLabel,
                   sampleRateHz = SAMPLE_RATE_HZ,
                   channelLabel = "MONO",
                   formatLabel = "PCM_16BIT",
                   minBufferBytes = minBuf,
                   allocatedBufferBytes = allocatedBufBytes,
                   framesRead = framesRead,
+                  totalSamplesRead = totalSamplesRead,
                   zeroLengthReadCount = zeroReads,
                   readErrorCount = readErrors,
                   permissionGranted = true,
@@ -262,12 +280,14 @@ class LocalAudioWakeEngine(
                 publishHealthThrottled(
                   CaptureHealthSnapshot(
                     isCapturing = true,
+                    audioSourceLabel = preferredLabel,
                     sampleRateHz = SAMPLE_RATE_HZ,
                     channelLabel = "MONO",
                     formatLabel = "PCM_16BIT",
                     minBufferBytes = minBuf,
                     allocatedBufferBytes = allocatedBufBytes,
                     framesRead = framesRead,
+                    totalSamplesRead = totalSamplesRead,
                     zeroLengthReadCount = zeroReads,
                     readErrorCount = readErrors,
                     silentInputDetected = true,
@@ -280,34 +300,78 @@ class LocalAudioWakeEngine(
             }
             consecutiveReadErrors = 0
             framesRead++
+            totalSamplesRead += read
 
             val frame = analyzePcmFrame(pcmBuffer, read)
+            val now = System.currentTimeMillis()
+            if (frame.peakAmplitude == 0) {
+              consecutiveDigitalZeroFrames++
+            } else {
+              consecutiveDigitalZeroFrames = 0L
+            }
+
             if (frame.rms < SILENT_FRAME_RMS) {
               consecutiveSilentFrames++
             } else {
               consecutiveSilentFrames = 0L
+              silenceStartMs = now
             }
+            val silenceDurationMs = (now - silenceStartMs).coerceAtLeast(0L)
             val silentDetected = consecutiveSilentFrames >= SILENT_FRAMES_THRESHOLD
+
+            // Adaptive ambient noise floor updates smoothly when audio is quiet and idle
+            val inIdleStandby =
+              synchronized(assemblerLock) {
+                utteranceAssembler.state == PcmPreRollUtteranceAssembler.State.IDLE_PRE_ROLL
+              }
+            if (inIdleStandby && !pausedForEcho && frame.rms < noiseFloorRms * 1.45) {
+              noiseFloorRms = (noiseFloorRms * 0.94 + frame.rms * 0.06).coerceIn(60.0, 2000.0)
+            }
+            val dynamicThreshold = (noiseFloorRms * SPEECH_TO_NOISE_RATIO).coerceAtLeast(MIN_SPEECH_RMS)
+
             publishHealthThrottled(
               CaptureHealthSnapshot(
                 isCapturing = true,
+                audioSourceLabel = preferredLabel,
                 sampleRateHz = SAMPLE_RATE_HZ,
                 channelLabel = "MONO",
                 formatLabel = "PCM_16BIT",
                 minBufferBytes = minBuf,
                 allocatedBufferBytes = allocatedBufBytes,
                 framesRead = framesRead,
+                totalSamplesRead = totalSamplesRead,
                 zeroLengthReadCount = zeroReads,
                 readErrorCount = readErrors,
                 lastRms = frame.rms,
+                lastPeakAmplitude = frame.peakAmplitude,
                 lastDb = frame.decibels,
+                silenceDurationMs = silenceDurationMs,
+                activeVadThresholdRms = dynamicThreshold,
                 silentInputDetected = silentDetected,
                 permissionGranted = true,
+                lastError =
+                  if (consecutiveDigitalZeroFrames >= DIGITAL_ZERO_WARNING_FRAMES) {
+                    "DIGITAL_ZERO_PCM (check OS mic mute or privacy toggle)"
+                  } else null,
               )
             )
             onLevel(frame.normalizedLevel, frame.decibels)
 
-            val now = System.currentTimeMillis()
+            // Some Android devices return pure digital zeros on VOICE_RECOGNITION; switch once to AudioSource.MIC.
+            if (!micFallbackAttempted &&
+              activeAudioSource == MediaRecorder.AudioSource.VOICE_RECOGNITION &&
+              consecutiveDigitalZeroFrames >= DIGITAL_ZERO_FALLBACK_FRAMES
+            ) {
+              micFallbackAttempted = true
+              activeAudioSource = MediaRecorder.AudioSource.MIC
+              audioSourceLabel = "MIC"
+              VoicePipelineDiagnostics.record(
+                VoicePipelineState.VOICE_PIPELINE_ERROR,
+                "VOICE_RECOGNITION returned pure zeros (${consecutiveDigitalZeroFrames} frames); switching to MIC source.",
+              )
+              throw IllegalStateException("Pure digital silence on VOICE_RECOGNITION — retrying with AudioSource.MIC")
+            }
+
             if (pausedForEcho || now < suppressUntilEpochMs) {
               synchronized(assemblerLock) {
                 utteranceAssembler.reset()
@@ -315,16 +379,6 @@ class LocalAudioWakeEngine(
               continue
             }
 
-            // Adaptive ambient noise floor updates smoothly when audio is quiet and idle
-            val inIdleStandby =
-              synchronized(assemblerLock) {
-                utteranceAssembler.state == PcmPreRollUtteranceAssembler.State.IDLE_PRE_ROLL
-              }
-            if (inIdleStandby && frame.rms < noiseFloorRms * 1.45) {
-              noiseFloorRms = (noiseFloorRms * 0.94 + frame.rms * 0.06).coerceIn(140.0, 2600.0)
-            }
-
-            val dynamicThreshold = (noiseFloorRms * SPEECH_TO_NOISE_RATIO).coerceAtLeast(MIN_SPEECH_RMS)
             val speechLike = isSpeechLikeFrame(frame, dynamicThreshold)
 
             // Continuous pre-roll + live utterance capture — AudioRecord is NEVER released or restarted!
@@ -337,6 +391,14 @@ class LocalAudioWakeEngine(
                 )
               }
             if (completedUtterance != null) {
+              VoicePipelineDiagnostics.recordUtteranceReady(
+                sampleCount = completedUtterance.pcmSampleCount,
+                preRollSamples = completedUtterance.preRollSampleCount,
+                wavBytes = completedUtterance.wavBytes.size,
+                rms = completedUtterance.rms,
+                peak = completedUtterance.peakAmplitude,
+                voicedDurationMs = completedUtterance.voicedDurationMs,
+              )
               onUtteranceCaptured(completedUtterance)
             }
           }
@@ -421,27 +483,33 @@ class LocalAudioWakeEngine(
     private const val FRAME_SAMPLES = 1024 // ~64ms per analysis window
     private const val TRIGGER_HOLD_MS = PcmPreRollUtteranceAssembler.DEFAULT_TRIGGER_HOLD_MS
     private const val ECHO_TAIL_SUPPRESSION_MS = 650L
-    private const val SPEECH_TO_NOISE_RATIO = 3.0
-    private const val MIN_SPEECH_RMS = 950.0
+    private const val SPEECH_TO_NOISE_RATIO = 2.4
+    private const val MIN_SPEECH_RMS = 320.0
     private const val SILENT_FRAME_RMS = 15.0
     private const val SILENT_FRAMES_THRESHOLD = 45L // ~2.9s pure digital silence
+    private const val DIGITAL_ZERO_WARNING_FRAMES = 32L // ~2s exact zeros
+    private const val DIGITAL_ZERO_FALLBACK_FRAMES = 48L // ~3s exact zeros triggers MIC fallback once
     private const val HEALTH_PUBLISH_INTERVAL_MS = 750L
     private const val MAX_CONSECUTIVE_READ_ERRORS = 5
 
     data class FrameMetrics(
       val rms: Double,
+      val peakAmplitude: Int,
       val zeroCrossingRate: Double,
       val normalizedLevel: Float,
       val decibels: Float,
     )
 
     fun analyzePcmFrame(samples: ShortArray, count: Int): FrameMetrics {
-      if (count <= 0) return FrameMetrics(0.0, 0.0, 0f, -60f)
+      if (count <= 0) return FrameMetrics(0.0, 0, 0.0, 0f, -60f)
       var sumSq = 0.0
+      var peak = 0
       var zeroCrossings = 0
       var prev = samples[0].toInt()
       for (i in 0 until count) {
         val v = samples[i].toInt()
+        val av = abs(v)
+        if (av > peak) peak = av
         sumSq += v.toDouble() * v.toDouble()
         if ((v >= 0 && prev < 0) || (v < 0 && prev >= 0)) zeroCrossings++
         prev = v
@@ -450,7 +518,13 @@ class LocalAudioWakeEngine(
       val zcr = zeroCrossings.toDouble() / count
       val db = if (rms > 1.0) (20.0 * log10(rms / 32767.0)).toFloat().coerceIn(-60f, 0f) else -60f
       val normalized = ((db + 55f) / 48f).coerceIn(0f, 1f)
-      return FrameMetrics(rms = rms, zeroCrossingRate = zcr, normalizedLevel = normalized, decibels = db)
+      return FrameMetrics(
+        rms = rms,
+        peakAmplitude = peak,
+        zeroCrossingRate = zcr,
+        normalizedLevel = normalized,
+        decibels = db,
+      )
     }
 
     /**
@@ -458,8 +532,8 @@ class LocalAudioWakeEngine(
      */
     fun isSpeechLikeFrame(metrics: FrameMetrics, thresholdRms: Double): Boolean {
       if (metrics.rms < thresholdRms) return false
-      // Typical voiced/unvoiced speech ZCR at 16kHz lies comfortably in 0.02..0.42
-      return abs(metrics.zeroCrossingRate) in 0.02..0.42
+      // Typical voiced/unvoiced speech ZCR at 16kHz lies comfortably in 0.015..0.48
+      return abs(metrics.zeroCrossingRate) in 0.015..0.48
     }
   }
 }
